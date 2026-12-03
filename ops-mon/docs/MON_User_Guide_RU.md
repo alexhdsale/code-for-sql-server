@@ -148,7 +148,7 @@ EXEC OPS.mon.usp_SetCheck @Database = N'MioCore', @Check = 'RETENTION', @Enabled
 | LONGQ | long_queries | долгие запросы | long_query_warn/crit_minutes (30/120) |
 | OPENTRAN | open_trans | открытые или «забытые» транзакции | open_tran_warn/crit_minutes (15/60) |
 | DEADLOCK | deadlocks | каждый deadlock | deadlock_severity (WARNING) |
-| IOLAT | io_latency | задержка I/O по файлам | io_latency_warn_ms (50) |
+| IOLAT | io_latency | устойчивая нагрузка на диск: задержка чтения или записи любого файла >= порога несколько минут подряд; ОДНА проблема на сервер (5.10) | io_latency_warn_ms (200), io_pressure_minutes (5), io_pressure_hold_minutes (15) |
 | *серверные:* DB_STATE, AGENT_FAIL, JOB_SLA, JOB_LONG, RDS_TASKS, ERRORLOG, LOGIN_FAIL, DEADLOCK_STORM, CPU, MEMGRANTS, TEMPDB, STORAGE, RESTART, MAIL | mon.ServerCheck.is_enabled | см. `usp_ShowChecks`, набор 2 | см. колонку «Tuned by» |
 
 ### 3.6 Что происходит, когда галочку снимают или ставят

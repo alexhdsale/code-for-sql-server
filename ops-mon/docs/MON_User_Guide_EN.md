@@ -209,7 +209,7 @@ Server → **Reports → Custom Reports…** → `MON_Checks_and_Retention.rdl` 
 | LONGQ | long_queries | Long-running requests | long_query_warn/crit_minutes (30/120) |
 | OPENTRAN | open_trans | Idle / long open transactions | open_tran_warn/crit_minutes (15/60) |
 | DEADLOCK | deadlocks | Each deadlock | deadlock_severity (WARNING) |
-| IOLAT | io_latency | Read/write latency per file | io_latency_warn_ms (50) |
+| IOLAT | io_latency | Storage under sustained pressure: any file's read or write latency >= limit for several minutes; ONE server-level issue (5.10) | io_latency_warn_ms (200), io_pressure_minutes (5), io_pressure_hold_minutes (15) |
 | *Server:* DB_STATE, AGENT_FAIL, JOB_SLA, JOB_LONG, RDS_TASKS, ERRORLOG, LOGIN_FAIL, DEADLOCK_STORM, CPU, MEMGRANTS, TEMPDB, STORAGE, RESTART, MAIL, OLA_LOG | mon.ServerCheck.is_enabled | see `usp_ShowChecks` set 2 | see "Tuned by" |
 
 > **Tip — daily DIFF schedule.** The DIFF default SLA is 6 hours. If data backups run once a day, raise the SLA to 26 hours instead of switching the check off:
