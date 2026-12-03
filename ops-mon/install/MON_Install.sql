@@ -4,7 +4,7 @@
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.8.1 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.9.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -46,6 +46,10 @@
                     Messages tab; a forced mail_profile that does not exist on this instance falls back to
                     the only profile defined here.
              5.8.1: fix Msg 10714 in usp_CollectTempdb (MERGE with two WHEN MATCHED UPDATE clauses) - 5.8.0 failed its self-test.
+             5.9.0: simplified defaults - global switches diff_backup_enabled = 0 (DIFF backup check OFF for every
+                    database) and ola_enabled = 0 (Ola Hallengren CommandLog collector, OLA_LOG check and the
+                    Ola jobs in the maintenance-job SLA check OFF). Applied on upgrade too; 1 = back on.
+                    New Python Check Editor (tools/mon_editor) with AWS Secrets Manager login.
 ================================================================================
 
 WHAT IS NEW COMPARED WITH OPS.monitor REV 4
@@ -189,7 +193,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.8.1';
+DECLARE @version varchar(20) = '5.9.0';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -306,6 +310,8 @@ GO
     ,('deadlock_storm_per_hour',       N'10',                             'int',    'issues',     0, N'Deadlocks in the last hour that raise a CRITICAL DEADLOCK_STORM.')
     ,('full_max_age_minutes',          N'1440',                           'int',    'backup',     0, N'Default FULL SLA for newly discovered databases.')
     ,('diff_max_age_minutes',          N'360',                            'int',    'backup',     0, N'Default DIFF/effective data backup SLA for new databases.')
+    ,('diff_backup_enabled',           N'0',                              'bit',    'backup',     0, N'[5.9] Global switch for the DIFF backup check. 0 = OFF for every database (default; per-database checkboxes are kept but ignored). 1 = the per-database diff_backup checkbox decides.')
+    ,('ola_enabled',                   N'0',                              'bit',    'ola',        0, N'[5.9] Global switch for Ola Hallengren monitoring: CommandLog collector, OLA_LOG check (CommandLog errors) and the Ola jobs (DatabaseBackup / DatabaseIntegrityCheck / IndexOptimize / cleanup) in the JOB_SLA check. 0 = OFF (default), 1 = ON. RDS native backup and custom jobs are not affected.')
     ,('log_max_age_minutes',           N'30',                             'int',    'backup',     0, N'Default LOG SLA for new FULL-recovery databases.')
     ,('checkdb_max_age_days',          N'8',                              'int',    'backup',     0, N'Default last-known-good CHECKDB SLA for new databases.')
     ,('rds_task_stuck_hours',          N'4',                              'int',    'backup',     0, N'RDS native backup task CREATED/IN_PROGRESS longer than this = stuck.')
@@ -979,7 +985,7 @@ GO
     /* code            scope       column                   key pattern          display                  sort description / thresholds */
      ('MONITORED',     'DATABASE', 'monitored',             NULL,                N'Monitored',             10, N'Master switch. OFF = the database is ignored by every check and its open issues are closed silently.', NULL)
     ,('FULL',          'DATABASE', 'full_backup',           N'BACKUP:FULL:%',    N'Full backup',           20, N'Last FULL backup age vs SLA (msdb, RDS native task).', N'DatabasePolicy.full_max_age_minutes')
-    ,('DIFF',          'DATABASE', 'diff_backup',           N'BACKUP:DIFF:%',    N'Diff backup',           30, N'Last DIFF or FULL (effective data backup) age vs SLA.', N'DatabasePolicy.diff_max_age_minutes')
+    ,('DIFF',          'DATABASE', 'diff_backup',           N'BACKUP:DIFF:%',    N'Diff backup',           30, N'Last DIFF or FULL (effective data backup) age vs SLA. Global switch: setting diff_backup_enabled (default 0 = OFF everywhere).', N'DatabasePolicy.diff_max_age_minutes / diff_backup_enabled')
     ,('LOG',           'DATABASE', 'log_backup',            N'BACKUP:LOG:%',     N'Log backup',            40, N'Last LOG backup age vs SLA, broken log chain. Not applicable to SIMPLE recovery.', N'DatabasePolicy.log_max_age_minutes')
     ,('RETENTION',     'DATABASE', 'backup_retention',      N'RETENTION:%',      N'Backup retention',      50, N'Backup history depth (days) vs target, no backups of an enabled type, gaps in the chain.', N'DatabaseCheck.retention_days / setting backup_retention_target_days')
     ,('CHECKDB',       'DATABASE', 'checkdb',               N'CHECKDB:%',        N'CHECKDB',               60, N'Last known good DBCC CHECKDB age.', N'DatabasePolicy.checkdb_max_age_days')
@@ -996,7 +1002,7 @@ GO
     ,('IOLAT',         'DATABASE', 'io_latency',            N'IOLAT:%',          N'I/O latency',          170, N'Average read/write latency per file over the last hour.', N'io_latency_warn_ms / io_latency_min_ios')
     ,('DB_STATE',      'SERVER',   NULL,                    N'DBSTATE:%',        N'Database state',       200, N'Database not ONLINE, SINGLE_USER, or dropped.', NULL)
     ,('AGENT_FAIL',    'SERVER',   NULL,                    N'JOBFAIL:%',        N'Agent job failures',   210, N'Any SQL Agent job failed or was cancelled.', N'event_lookback_hours')
-    ,('JOB_SLA',       'SERVER',   NULL,                    N'JOBSLA:%',         N'Maintenance job SLA',  220, N'Ola Hallengren / RDS backup jobs: hours since last success, disabled, missing.', N'mon.JobPolicy.max_hours_since_success')
+    ,('JOB_SLA',       'SERVER',   NULL,                    N'JOBSLA:%',         N'Maintenance job SLA',  220, N'Ola Hallengren / RDS backup jobs: hours since last success, disabled, missing. Ola jobs only when ola_enabled = 1.', N'mon.JobPolicy.max_hours_since_success / ola_enabled')
     ,('JOB_LONG',      'SERVER',   NULL,                    N'JOBLONG:%',        N'Job duration anomaly', 230, N'Running job far longer than its 30-day median.', N'job_duration_factor / job_duration_min_minutes')
     ,('RDS_TASKS',     'SERVER',   NULL,                    N'RDS%',             N'RDS native tasks',     240, N'RDS native backup task failed, cancelled or stuck.', N'rds_task_stuck_hours')
     ,('ERRORLOG',      'SERVER',   NULL,                    N'ERRLOG:%',         N'SQL error log',        250, N'High-signal error log entries (823/824/825, 9002, 17883, sev 20+...).', NULL)
@@ -1234,13 +1240,28 @@ BEGIN
 END;
 GO
 
-/* Flat (unpivoted) view of the matrix: one row per database and check. */
+/* [5.9] Is this JobPolicy row an Ola Hallengren job (auto-discovered, not the RDS native backup job)? */
+CREATE OR ALTER FUNCTION mon.fn_IsOlaJob(@job_type varchar(30), @auto_discovered bit)
+RETURNS bit
+AS
+BEGIN
+    RETURN CASE WHEN @auto_discovered = 1
+                 AND @job_type IN ('BACKUP_LOG', 'BACKUP_DIFF', 'BACKUP_FULL', 'INTEGRITY_CHECK', 'INDEX_OPTIMIZE', 'CLEANUP')
+                THEN 1 ELSE 0 END;
+END;
+GO
+
+/* Flat (unpivoted) view of the matrix: one row per database and check.
+   [5.9] DIFF is effective only when the global setting diff_backup_enabled = 1. */
 CREATE OR ALTER VIEW mon.vw_DatabaseCheckFlat
 AS
 SELECT c.database_name, c.monitored, v.check_code, v.is_enabled
 FROM mon.DatabaseCheck AS c
+CROSS JOIN (SELECT CONVERT(bit, ISNULL(MAX(CASE WHEN s.setting_name = 'diff_backup_enabled'
+                                                THEN TRY_CONVERT(int, s.setting_value) END), 0)) AS diff_on
+            FROM mon.Setting AS s) AS g
 CROSS APPLY (VALUES
-    ('FULL', c.full_backup), ('DIFF', c.diff_backup), ('LOG', c.log_backup), ('RETENTION', c.backup_retention),
+    ('FULL', c.full_backup), ('DIFF', CONVERT(bit, c.diff_backup & g.diff_on)), ('LOG', c.log_backup), ('RETENTION', c.backup_retention),
     ('CHECKDB', c.checkdb), ('LOGUSED', c.log_used), ('VLF', c.vlf_count), ('FILEMAX', c.file_near_max),
     ('DRIFT', c.config_drift), ('CONFIG', c.config_best_practice), ('QSTORE', c.query_store),
     ('BLOCKING', c.blocking), ('LONGQ', c.long_queries), ('OPENTRAN', c.open_trans),
@@ -1266,6 +1287,17 @@ BEGIN
     IF @database_name IS NOT NULL
        AND EXISTS (SELECT 1 FROM mon.DatabaseCheck AS d WHERE d.database_name = @database_name AND d.monitored = 0)
         RETURN 0;
+
+    /* [5.9] global Ola switch: OLA_LOG off, and Ola jobs (not RDS native / custom ones) drop out of JOB_SLA */
+    /* (mon.fn_SettingInt is created later in the installer - read mon.Setting directly here) */
+    IF ISNULL((SELECT TRY_CONVERT(int, x.setting_value) FROM mon.Setting AS x WHERE x.setting_name = 'ola_enabled'), 0) = 0
+    BEGIN
+        IF @code = 'OLA_LOG' RETURN 0;
+        IF @code = 'JOB_SLA'
+           AND EXISTS (SELECT 1 FROM mon.JobPolicy AS p
+                       WHERE CONCAT(N'JOBSLA:', p.job_id) = @issue_key AND mon.fn_IsOlaJob(p.job_type, p.auto_discovered) = 1)
+            RETURN 0;
+    END;
 
     IF @scope = 'SERVER'
         RETURN ISNULL((SELECT s.is_enabled FROM mon.ServerCheck AS s WHERE s.check_code = @code), 1);
@@ -1309,8 +1341,8 @@ GO
 
 MERGE mon.CheckCatalog AS t
 USING (VALUES ('OLA_LOG', 'SERVER', CONVERT(sysname, NULL), N'OLAFAIL:%', N'Ola CommandLog errors', 245,
-               N'Failed commands in Ola Hallengren dbo.CommandLog (backup, DBCC CHECKDB, index/statistics maintenance, cleanup).',
-               N'ola_commandlog_database')) AS s(check_code, scope, column_name, key_pattern, display_name, sort_order, description, threshold_info)
+               N'Failed commands in Ola Hallengren dbo.CommandLog (backup, DBCC CHECKDB, index/statistics maintenance, cleanup). Only when ola_enabled = 1.',
+               N'ola_enabled / ola_commandlog_database')) AS s(check_code, scope, column_name, key_pattern, display_name, sort_order, description, threshold_info)
 ON t.check_code = s.check_code
 WHEN MATCHED THEN UPDATE SET scope = s.scope, key_pattern = s.key_pattern, display_name = s.display_name,
      sort_order = s.sort_order, description = s.description, threshold_info = s.threshold_info
@@ -3841,7 +3873,8 @@ WITH B AS
 (
     SELECT p.database_name,
            ISNULL(dc.monitored, 1) AS is_monitored,       /* on/off flags come from the check matrix */
-           ISNULL(dc.full_backup, 1) AS require_full, ISNULL(dc.diff_backup, 1) AS require_diff,
+           ISNULL(dc.full_backup, 1) AS require_full,
+           CASE WHEN g.diff_on = 1 THEN ISNULL(dc.diff_backup, 1) ELSE 0 END AS require_diff,   /* [5.9] global switch */
            ISNULL(dc.log_backup, 1) AS require_log, ISNULL(dc.checkdb, 1) AS require_checkdb,
            p.full_max_age_minutes, p.diff_max_age_minutes, p.log_max_age_minutes, p.checkdb_max_age_days,
            ISNULL(s.is_present, 0) AS is_present, s.state_desc, s.recovery_model, s.create_date_utc,
@@ -3863,6 +3896,9 @@ WITH B AS
            cd.checkdb_supported
     FROM mon.DatabasePolicy AS p
     LEFT JOIN mon.DatabaseCheck  AS dc ON dc.database_name = p.database_name
+    CROSS JOIN (SELECT ISNULL(MAX(CASE WHEN x.setting_name = 'diff_backup_enabled'
+                                       THEN TRY_CONVERT(int, x.setting_value) END), 0) AS diff_on
+                FROM mon.Setting AS x) AS g
     LEFT JOIN mon.DatabaseStatus AS s ON s.database_name = p.database_name
     LEFT JOIN mon.BackupStatus   AS b ON b.database_name = p.database_name
     OUTER APPLY (SELECT MAX(o.end_utc) AS last_ok_utc FROM mon.OlaCommand AS o
@@ -3938,13 +3974,16 @@ GO
 
 CREATE OR ALTER VIEW mon.vw_JobHealth
 AS
-SELECT p.job_id, p.job_name, p.job_type, p.max_hours_since_success, p.is_monitored,
+SELECT p.job_id, p.job_name, p.job_type, p.max_hours_since_success,
+       /* [5.9] Ola jobs count only when ola_enabled = 1 */
+       CONVERT(bit, CASE WHEN g.ola_on = 0 AND mon.fn_IsOlaJob(p.job_type, p.auto_discovered) = 1 THEN 0
+                         ELSE p.is_monitored END) AS is_monitored,
        j.enabled AS agent_enabled,
        lr.run_status AS last_run_status, lr.run_start_utc AS last_run_utc, lr.duration_s AS last_duration_s,
        lr.message AS last_message, ls.last_success_utc, bl.median_s, bl.successful_runs,
        CASE
            WHEN j.job_id IS NULL THEN 'NOT_FOUND'
-           WHEN p.is_monitored = 0 THEN 'NOT_MONITORED'
+           WHEN p.is_monitored = 0 OR (g.ola_on = 0 AND mon.fn_IsOlaJob(p.job_type, p.auto_discovered) = 1) THEN 'NOT_MONITORED'
            WHEN j.enabled = 0 THEN 'DISABLED'
            WHEN lr.run_status IN (0, 3) THEN 'FAILED'
            WHEN ls.last_success_utc IS NULL THEN 'NEVER_SUCCEEDED'
@@ -3952,6 +3991,9 @@ SELECT p.job_id, p.job_name, p.job_type, p.max_hours_since_success, p.is_monitor
            ELSE 'OK'
        END AS health_status
 FROM mon.JobPolicy AS p
+CROSS JOIN (SELECT ISNULL(MAX(CASE WHEN x.setting_name = 'ola_enabled'
+                                   THEN TRY_CONVERT(int, x.setting_value) END), 0) AS ola_on
+            FROM mon.Setting AS x) AS g
 LEFT JOIN msdb.dbo.sysjobs AS j ON j.job_id = p.job_id
 OUTER APPLY (SELECT TOP (1) r.run_status, r.run_start_utc, r.duration_s, r.message
              FROM mon.AgentJobRun AS r WHERE r.job_id = p.job_id
@@ -4455,6 +4497,7 @@ BEGIN
               AND o.start_utc >= DATEADD(HOUR, -@lookback, @now);
 
             IF EXISTS (SELECT 1 FROM #CompOk WHERE component_name = 'OLA_COMMANDLOG')
+               OR ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 0          /* [5.9] off: nothing to wait for */
                 INSERT #Scope VALUES ('OLA');
 
             IF EXISTS (SELECT 1 FROM #CompOk WHERE component_name = 'AGENT')
@@ -4940,10 +4983,13 @@ WITH Z AS
     SELECT DATEPART(TZOFFSET, SYSDATETIMEOFFSET()) AS tz_off_min,
            CONVERT(datetime2(0), SYSUTCDATETIME()) AS now_utc,
            ISNULL((SELECT TRY_CONVERT(int, setting_value) FROM mon.Setting WHERE setting_name = 'backup_retention_target_days'), 7) AS def_target,
-           (SELECT TRY_CONVERT(int, NULLIF(setting_value, N'')) FROM mon.Setting WHERE setting_name = 'backup_storage_retention_days') AS def_storage
+           (SELECT TRY_CONVERT(int, NULLIF(setting_value, N'')) FROM mon.Setting WHERE setting_name = 'backup_storage_retention_days') AS def_storage,
+           ISNULL((SELECT TRY_CONVERT(int, setting_value) FROM mon.Setting WHERE setting_name = 'diff_backup_enabled'), 0) AS diff_on   /* [5.9] */
 ), Cfg AS
 (
-    SELECT c.database_name, c.monitored, c.full_backup, c.diff_backup, c.log_backup, c.backup_retention,
+    SELECT c.database_name, c.monitored, c.full_backup,
+           CONVERT(bit, CASE WHEN Z.diff_on = 1 THEN c.diff_backup ELSE 0 END) AS diff_backup,
+           c.log_backup, c.backup_retention,
            ISNULL(c.retention_days, Z.def_target) AS target_days,
            /* declared lifecycle of files on storage (S3 rule / Ola @CleanupTime); NULL = not declared */
            COALESCE(c.storage_retention_days, Z.def_storage) AS storage_days,
@@ -5106,13 +5152,14 @@ CREATE OR ALTER PROCEDURE mon.usp_ShowChecks
 AS
 BEGIN
     SET NOCOUNT ON;
-    DECLARE @y nchar(1) = NCHAR(10004), @na nvarchar(3) = N'n/a', @def int = ISNULL(mon.fn_SettingInt('backup_retention_target_days'), 7);
+    DECLARE @y nchar(1) = NCHAR(10004), @na nvarchar(3) = N'n/a', @def int = ISNULL(mon.fn_SettingInt('backup_retention_target_days'), 7),
+            @diff_on int = ISNULL(mon.fn_SettingInt('diff_backup_enabled'), 0);   /* [5.9] */
 
     SELECT c.database_name AS [Database],
            ISNULL(s.recovery_model, N'?') AS [Recovery],
            CASE WHEN c.monitored = 1 THEN @y ELSE N'' END AS [Monitored],
            CASE WHEN c.monitored = 0 THEN N'-' WHEN c.full_backup = 1 THEN @y ELSE N'' END AS [Full],
-           CASE WHEN c.monitored = 0 THEN N'-' WHEN c.diff_backup = 1 THEN @y ELSE N'' END AS [Diff],
+           CASE WHEN c.monitored = 0 THEN N'-' WHEN @diff_on = 0 THEN N'off (global)' WHEN c.diff_backup = 1 THEN @y ELSE N'' END AS [Diff],
            CASE WHEN c.monitored = 0 THEN N'-' WHEN ISNULL(s.recovery_model, N'FULL') <> N'FULL' THEN @na
                 WHEN c.log_backup = 1 THEN @y ELSE N'' END AS [Log],
            CASE WHEN c.monitored = 0 THEN N'-' WHEN c.backup_retention = 1 THEN @y ELSE N'' END AS [Retention],
@@ -6300,7 +6347,8 @@ BEGIN
             ISNULL(@rows, mon.fn_EmptyRow(7, N'No maintenance jobs discovered.')));
 
         /* ---------------- 5b. Ola Hallengren CommandLog ---------------- */
-        IF EXISTS (SELECT 1 FROM mon.OlaSource WHERE is_active = 1) OR EXISTS (SELECT 1 FROM mon.OlaCommand)
+        IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1      /* [5.9] Ola monitoring is opt-in */
+           AND (EXISTS (SELECT 1 FROM mon.OlaSource WHERE is_active = 1) OR EXISTS (SELECT 1 FROM mon.OlaCommand))
         BEGIN
             SET @rows =
             (
@@ -7750,7 +7798,10 @@ BEGIN
                 EXEC mon.usp_CollectDatabaseState;
                 EXEC mon.usp_CollectBackups;
                 EXEC mon.usp_CollectAgent;
-                EXEC mon.usp_CollectOlaCommandLog;
+                IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1     /* [5.9] Ola monitoring is opt-in */
+                    EXEC mon.usp_CollectOlaCommandLog;
+                ELSE
+                    DELETE mon.ComponentStatus WHERE component_name IN ('OLA_COMMANDLOG', 'OLA_DISCOVERY');
                 SET @read_elog = CASE WHEN SYSUTCDATETIME() >= @next_elog THEN 1 ELSE 0 END;
                 EXEC mon.usp_CollectEvents @ReadErrorLog = @read_elog;
                 IF @read_elog = 1 SET @next_elog = DATEADD(MINUTE, @elog_m, SYSUTCDATETIME());
@@ -8036,7 +8087,8 @@ EXEC mon.usp_SyncPolicies;
 EXEC mon.usp_CollectDatabaseState;
 EXEC mon.usp_CollectBackups;
 EXEC mon.usp_CollectAgent;
-EXEC mon.usp_CollectOlaCommandLog;
+IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1 EXEC mon.usp_CollectOlaCommandLog;   /* [5.9] opt-in */
+ELSE DELETE mon.ComponentStatus WHERE component_name IN ('OLA_COMMANDLOG', 'OLA_DISCOVERY');
 EXEC mon.usp_CollectEvents @ReadErrorLog = 1;
 EXEC mon.usp_CollectPerf;
 EXEC mon.usp_CollectTempdb;
