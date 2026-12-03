@@ -44,7 +44,7 @@ GO
     /* code            scope       column                   key pattern          display                  sort description / thresholds */
      ('MONITORED',     'DATABASE', 'monitored',             NULL,                N'Monitored',             10, N'Master switch. OFF = the database is ignored by every check and its open issues are closed silently.', NULL)
     ,('FULL',          'DATABASE', 'full_backup',           N'BACKUP:FULL:%',    N'Full backup',           20, N'Last FULL backup age vs SLA (msdb, RDS native task).', N'DatabasePolicy.full_max_age_minutes')
-    ,('DIFF',          'DATABASE', 'diff_backup',           N'BACKUP:DIFF:%',    N'Diff backup',           30, N'Last DIFF or FULL (effective data backup) age vs SLA.', N'DatabasePolicy.diff_max_age_minutes')
+    ,('DIFF',          'DATABASE', 'diff_backup',           N'BACKUP:DIFF:%',    N'Diff backup',           30, N'Last DIFF or FULL (effective data backup) age vs SLA. Global switch: setting diff_backup_enabled (default 0 = OFF everywhere).', N'DatabasePolicy.diff_max_age_minutes / diff_backup_enabled')
     ,('LOG',           'DATABASE', 'log_backup',            N'BACKUP:LOG:%',     N'Log backup',            40, N'Last LOG backup age vs SLA, broken log chain. Not applicable to SIMPLE recovery.', N'DatabasePolicy.log_max_age_minutes')
     ,('RETENTION',     'DATABASE', 'backup_retention',      N'RETENTION:%',      N'Backup retention',      50, N'Backup history depth (days) vs target, no backups of an enabled type, gaps in the chain.', N'DatabaseCheck.retention_days / setting backup_retention_target_days')
     ,('CHECKDB',       'DATABASE', 'checkdb',               N'CHECKDB:%',        N'CHECKDB',               60, N'Last known good DBCC CHECKDB age.', N'DatabasePolicy.checkdb_max_age_days')
@@ -61,7 +61,7 @@ GO
     ,('IOLAT',         'DATABASE', 'io_latency',            N'IOLAT:%',          N'I/O latency',          170, N'Average read/write latency per file over the last hour.', N'io_latency_warn_ms / io_latency_min_ios')
     ,('DB_STATE',      'SERVER',   NULL,                    N'DBSTATE:%',        N'Database state',       200, N'Database not ONLINE, SINGLE_USER, or dropped.', NULL)
     ,('AGENT_FAIL',    'SERVER',   NULL,                    N'JOBFAIL:%',        N'Agent job failures',   210, N'Any SQL Agent job failed or was cancelled.', N'event_lookback_hours')
-    ,('JOB_SLA',       'SERVER',   NULL,                    N'JOBSLA:%',         N'Maintenance job SLA',  220, N'Ola Hallengren / RDS backup jobs: hours since last success, disabled, missing.', N'mon.JobPolicy.max_hours_since_success')
+    ,('JOB_SLA',       'SERVER',   NULL,                    N'JOBSLA:%',         N'Maintenance job SLA',  220, N'Ola Hallengren / RDS backup jobs: hours since last success, disabled, missing. Ola jobs only when ola_enabled = 1.', N'mon.JobPolicy.max_hours_since_success / ola_enabled')
     ,('JOB_LONG',      'SERVER',   NULL,                    N'JOBLONG:%',        N'Job duration anomaly', 230, N'Running job far longer than its 30-day median.', N'job_duration_factor / job_duration_min_minutes')
     ,('RDS_TASKS',     'SERVER',   NULL,                    N'RDS%',             N'RDS native tasks',     240, N'RDS native backup task failed, cancelled or stuck.', N'rds_task_stuck_hours')
     ,('ERRORLOG',      'SERVER',   NULL,                    N'ERRLOG:%',         N'SQL error log',        250, N'High-signal error log entries (823/824/825, 9002, 17883, sev 20+...).', NULL)
@@ -299,13 +299,28 @@ BEGIN
 END;
 GO
 
-/* Flat (unpivoted) view of the matrix: one row per database and check. */
+/* [5.9] Is this JobPolicy row an Ola Hallengren job (auto-discovered, not the RDS native backup job)? */
+CREATE OR ALTER FUNCTION mon.fn_IsOlaJob(@job_type varchar(30), @auto_discovered bit)
+RETURNS bit
+AS
+BEGIN
+    RETURN CASE WHEN @auto_discovered = 1
+                 AND @job_type IN ('BACKUP_LOG', 'BACKUP_DIFF', 'BACKUP_FULL', 'INTEGRITY_CHECK', 'INDEX_OPTIMIZE', 'CLEANUP')
+                THEN 1 ELSE 0 END;
+END;
+GO
+
+/* Flat (unpivoted) view of the matrix: one row per database and check.
+   [5.9] DIFF is effective only when the global setting diff_backup_enabled = 1. */
 CREATE OR ALTER VIEW mon.vw_DatabaseCheckFlat
 AS
 SELECT c.database_name, c.monitored, v.check_code, v.is_enabled
 FROM mon.DatabaseCheck AS c
+CROSS JOIN (SELECT CONVERT(bit, ISNULL(MAX(CASE WHEN s.setting_name = 'diff_backup_enabled'
+                                                THEN TRY_CONVERT(int, s.setting_value) END), 0)) AS diff_on
+            FROM mon.Setting AS s) AS g
 CROSS APPLY (VALUES
-    ('FULL', c.full_backup), ('DIFF', c.diff_backup), ('LOG', c.log_backup), ('RETENTION', c.backup_retention),
+    ('FULL', c.full_backup), ('DIFF', CONVERT(bit, c.diff_backup & g.diff_on)), ('LOG', c.log_backup), ('RETENTION', c.backup_retention),
     ('CHECKDB', c.checkdb), ('LOGUSED', c.log_used), ('VLF', c.vlf_count), ('FILEMAX', c.file_near_max),
     ('DRIFT', c.config_drift), ('CONFIG', c.config_best_practice), ('QSTORE', c.query_store),
     ('BLOCKING', c.blocking), ('LONGQ', c.long_queries), ('OPENTRAN', c.open_trans),
@@ -331,6 +346,17 @@ BEGIN
     IF @database_name IS NOT NULL
        AND EXISTS (SELECT 1 FROM mon.DatabaseCheck AS d WHERE d.database_name = @database_name AND d.monitored = 0)
         RETURN 0;
+
+    /* [5.9] global Ola switch: OLA_LOG off, and Ola jobs (not RDS native / custom ones) drop out of JOB_SLA */
+    /* (mon.fn_SettingInt is created later in the installer - read mon.Setting directly here) */
+    IF ISNULL((SELECT TRY_CONVERT(int, x.setting_value) FROM mon.Setting AS x WHERE x.setting_name = 'ola_enabled'), 0) = 0
+    BEGIN
+        IF @code = 'OLA_LOG' RETURN 0;
+        IF @code = 'JOB_SLA'
+           AND EXISTS (SELECT 1 FROM mon.JobPolicy AS p
+                       WHERE CONCAT(N'JOBSLA:', p.job_id) = @issue_key AND mon.fn_IsOlaJob(p.job_type, p.auto_discovered) = 1)
+            RETURN 0;
+    END;
 
     IF @scope = 'SERVER'
         RETURN ISNULL((SELECT s.is_enabled FROM mon.ServerCheck AS s WHERE s.check_code = @code), 1);
@@ -374,8 +400,8 @@ GO
 
 MERGE mon.CheckCatalog AS t
 USING (VALUES ('OLA_LOG', 'SERVER', CONVERT(sysname, NULL), N'OLAFAIL:%', N'Ola CommandLog errors', 245,
-               N'Failed commands in Ola Hallengren dbo.CommandLog (backup, DBCC CHECKDB, index/statistics maintenance, cleanup).',
-               N'ola_commandlog_database')) AS s(check_code, scope, column_name, key_pattern, display_name, sort_order, description, threshold_info)
+               N'Failed commands in Ola Hallengren dbo.CommandLog (backup, DBCC CHECKDB, index/statistics maintenance, cleanup). Only when ola_enabled = 1.',
+               N'ola_enabled / ola_commandlog_database')) AS s(check_code, scope, column_name, key_pattern, display_name, sort_order, description, threshold_info)
 ON t.check_code = s.check_code
 WHEN MATCHED THEN UPDATE SET scope = s.scope, key_pattern = s.key_pattern, display_name = s.display_name,
      sort_order = s.sort_order, description = s.description, threshold_info = s.threshold_info

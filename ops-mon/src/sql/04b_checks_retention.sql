@@ -22,10 +22,13 @@ WITH Z AS
     SELECT DATEPART(TZOFFSET, SYSDATETIMEOFFSET()) AS tz_off_min,
            CONVERT(datetime2(0), SYSUTCDATETIME()) AS now_utc,
            ISNULL((SELECT TRY_CONVERT(int, setting_value) FROM mon.Setting WHERE setting_name = 'backup_retention_target_days'), 7) AS def_target,
-           (SELECT TRY_CONVERT(int, NULLIF(setting_value, N'')) FROM mon.Setting WHERE setting_name = 'backup_storage_retention_days') AS def_storage
+           (SELECT TRY_CONVERT(int, NULLIF(setting_value, N'')) FROM mon.Setting WHERE setting_name = 'backup_storage_retention_days') AS def_storage,
+           ISNULL((SELECT TRY_CONVERT(int, setting_value) FROM mon.Setting WHERE setting_name = 'diff_backup_enabled'), 0) AS diff_on   /* [5.9] */
 ), Cfg AS
 (
-    SELECT c.database_name, c.monitored, c.full_backup, c.diff_backup, c.log_backup, c.backup_retention,
+    SELECT c.database_name, c.monitored, c.full_backup,
+           CONVERT(bit, CASE WHEN Z.diff_on = 1 THEN c.diff_backup ELSE 0 END) AS diff_backup,
+           c.log_backup, c.backup_retention,
            ISNULL(c.retention_days, Z.def_target) AS target_days,
            /* declared lifecycle of files on storage (S3 rule / Ola @CleanupTime); NULL = not declared */
            COALESCE(c.storage_retention_days, Z.def_storage) AS storage_days,
@@ -188,13 +191,14 @@ CREATE OR ALTER PROCEDURE mon.usp_ShowChecks
 AS
 BEGIN
     SET NOCOUNT ON;
-    DECLARE @y nchar(1) = NCHAR(10004), @na nvarchar(3) = N'n/a', @def int = ISNULL(mon.fn_SettingInt('backup_retention_target_days'), 7);
+    DECLARE @y nchar(1) = NCHAR(10004), @na nvarchar(3) = N'n/a', @def int = ISNULL(mon.fn_SettingInt('backup_retention_target_days'), 7),
+            @diff_on int = ISNULL(mon.fn_SettingInt('diff_backup_enabled'), 0);   /* [5.9] */
 
     SELECT c.database_name AS [Database],
            ISNULL(s.recovery_model, N'?') AS [Recovery],
            CASE WHEN c.monitored = 1 THEN @y ELSE N'' END AS [Monitored],
            CASE WHEN c.monitored = 0 THEN N'-' WHEN c.full_backup = 1 THEN @y ELSE N'' END AS [Full],
-           CASE WHEN c.monitored = 0 THEN N'-' WHEN c.diff_backup = 1 THEN @y ELSE N'' END AS [Diff],
+           CASE WHEN c.monitored = 0 THEN N'-' WHEN @diff_on = 0 THEN N'off (global)' WHEN c.diff_backup = 1 THEN @y ELSE N'' END AS [Diff],
            CASE WHEN c.monitored = 0 THEN N'-' WHEN ISNULL(s.recovery_model, N'FULL') <> N'FULL' THEN @na
                 WHEN c.log_backup = 1 THEN @y ELSE N'' END AS [Log],
            CASE WHEN c.monitored = 0 THEN N'-' WHEN c.backup_retention = 1 THEN @y ELSE N'' END AS [Retention],

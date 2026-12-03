@@ -487,7 +487,8 @@ BEGIN
             ISNULL(@rows, mon.fn_EmptyRow(7, N'No maintenance jobs discovered.')));
 
         /* ---------------- 5b. Ola Hallengren CommandLog ---------------- */
-        IF EXISTS (SELECT 1 FROM mon.OlaSource WHERE is_active = 1) OR EXISTS (SELECT 1 FROM mon.OlaCommand)
+        IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1      /* [5.9] Ola monitoring is opt-in */
+           AND (EXISTS (SELECT 1 FROM mon.OlaSource WHERE is_active = 1) OR EXISTS (SELECT 1 FROM mon.OlaCommand))
         BEGIN
             SET @rows =
             (

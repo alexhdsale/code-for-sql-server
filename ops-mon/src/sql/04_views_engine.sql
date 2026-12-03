@@ -9,7 +9,8 @@ WITH B AS
 (
     SELECT p.database_name,
            ISNULL(dc.monitored, 1) AS is_monitored,       /* on/off flags come from the check matrix */
-           ISNULL(dc.full_backup, 1) AS require_full, ISNULL(dc.diff_backup, 1) AS require_diff,
+           ISNULL(dc.full_backup, 1) AS require_full,
+           CASE WHEN g.diff_on = 1 THEN ISNULL(dc.diff_backup, 1) ELSE 0 END AS require_diff,   /* [5.9] global switch */
            ISNULL(dc.log_backup, 1) AS require_log, ISNULL(dc.checkdb, 1) AS require_checkdb,
            p.full_max_age_minutes, p.diff_max_age_minutes, p.log_max_age_minutes, p.checkdb_max_age_days,
            ISNULL(s.is_present, 0) AS is_present, s.state_desc, s.recovery_model, s.create_date_utc,
@@ -31,6 +32,9 @@ WITH B AS
            cd.checkdb_supported
     FROM mon.DatabasePolicy AS p
     LEFT JOIN mon.DatabaseCheck  AS dc ON dc.database_name = p.database_name
+    CROSS JOIN (SELECT ISNULL(MAX(CASE WHEN x.setting_name = 'diff_backup_enabled'
+                                       THEN TRY_CONVERT(int, x.setting_value) END), 0) AS diff_on
+                FROM mon.Setting AS x) AS g
     LEFT JOIN mon.DatabaseStatus AS s ON s.database_name = p.database_name
     LEFT JOIN mon.BackupStatus   AS b ON b.database_name = p.database_name
     OUTER APPLY (SELECT MAX(o.end_utc) AS last_ok_utc FROM mon.OlaCommand AS o
@@ -106,13 +110,16 @@ GO
 
 CREATE OR ALTER VIEW mon.vw_JobHealth
 AS
-SELECT p.job_id, p.job_name, p.job_type, p.max_hours_since_success, p.is_monitored,
+SELECT p.job_id, p.job_name, p.job_type, p.max_hours_since_success,
+       /* [5.9] Ola jobs count only when ola_enabled = 1 */
+       CONVERT(bit, CASE WHEN g.ola_on = 0 AND mon.fn_IsOlaJob(p.job_type, p.auto_discovered) = 1 THEN 0
+                         ELSE p.is_monitored END) AS is_monitored,
        j.enabled AS agent_enabled,
        lr.run_status AS last_run_status, lr.run_start_utc AS last_run_utc, lr.duration_s AS last_duration_s,
        lr.message AS last_message, ls.last_success_utc, bl.median_s, bl.successful_runs,
        CASE
            WHEN j.job_id IS NULL THEN 'NOT_FOUND'
-           WHEN p.is_monitored = 0 THEN 'NOT_MONITORED'
+           WHEN p.is_monitored = 0 OR (g.ola_on = 0 AND mon.fn_IsOlaJob(p.job_type, p.auto_discovered) = 1) THEN 'NOT_MONITORED'
            WHEN j.enabled = 0 THEN 'DISABLED'
            WHEN lr.run_status IN (0, 3) THEN 'FAILED'
            WHEN ls.last_success_utc IS NULL THEN 'NEVER_SUCCEEDED'
@@ -120,6 +127,9 @@ SELECT p.job_id, p.job_name, p.job_type, p.max_hours_since_success, p.is_monitor
            ELSE 'OK'
        END AS health_status
 FROM mon.JobPolicy AS p
+CROSS JOIN (SELECT ISNULL(MAX(CASE WHEN x.setting_name = 'ola_enabled'
+                                   THEN TRY_CONVERT(int, x.setting_value) END), 0) AS ola_on
+            FROM mon.Setting AS x) AS g
 LEFT JOIN msdb.dbo.sysjobs AS j ON j.job_id = p.job_id
 OUTER APPLY (SELECT TOP (1) r.run_status, r.run_start_utc, r.duration_s, r.message
              FROM mon.AgentJobRun AS r WHERE r.job_id = p.job_id
@@ -623,6 +633,7 @@ BEGIN
               AND o.start_utc >= DATEADD(HOUR, -@lookback, @now);
 
             IF EXISTS (SELECT 1 FROM #CompOk WHERE component_name = 'OLA_COMMANDLOG')
+               OR ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 0          /* [5.9] off: nothing to wait for */
                 INSERT #Scope VALUES ('OLA');
 
             IF EXISTS (SELECT 1 FROM #CompOk WHERE component_name = 'AGENT')

@@ -84,7 +84,10 @@ BEGIN
                 EXEC mon.usp_CollectDatabaseState;
                 EXEC mon.usp_CollectBackups;
                 EXEC mon.usp_CollectAgent;
-                EXEC mon.usp_CollectOlaCommandLog;
+                IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1     /* [5.9] Ola monitoring is opt-in */
+                    EXEC mon.usp_CollectOlaCommandLog;
+                ELSE
+                    DELETE mon.ComponentStatus WHERE component_name IN ('OLA_COMMANDLOG', 'OLA_DISCOVERY');
                 SET @read_elog = CASE WHEN SYSUTCDATETIME() >= @next_elog THEN 1 ELSE 0 END;
                 EXEC mon.usp_CollectEvents @ReadErrorLog = @read_elog;
                 IF @read_elog = 1 SET @next_elog = DATEADD(MINUTE, @elog_m, SYSUTCDATETIME());
@@ -370,7 +373,8 @@ EXEC mon.usp_SyncPolicies;
 EXEC mon.usp_CollectDatabaseState;
 EXEC mon.usp_CollectBackups;
 EXEC mon.usp_CollectAgent;
-EXEC mon.usp_CollectOlaCommandLog;
+IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1 EXEC mon.usp_CollectOlaCommandLog;   /* [5.9] opt-in */
+ELSE DELETE mon.ComponentStatus WHERE component_name IN ('OLA_COMMANDLOG', 'OLA_DISCOVERY');
 EXEC mon.usp_CollectEvents @ReadErrorLog = 1;
 EXEC mon.usp_CollectPerf;
 EXEC mon.usp_CollectTempdb;

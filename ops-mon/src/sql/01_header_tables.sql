@@ -4,7 +4,7 @@
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.8.1 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.9.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -46,6 +46,10 @@
                     Messages tab; a forced mail_profile that does not exist on this instance falls back to
                     the only profile defined here.
              5.8.1: fix Msg 10714 in usp_CollectTempdb (MERGE with two WHEN MATCHED UPDATE clauses) - 5.8.0 failed its self-test.
+             5.9.0: simplified defaults - global switches diff_backup_enabled = 0 (DIFF backup check OFF for every
+                    database) and ola_enabled = 0 (Ola Hallengren CommandLog collector, OLA_LOG check and the
+                    Ola jobs in the maintenance-job SLA check OFF). Applied on upgrade too; 1 = back on.
+                    New Python Check Editor (tools/mon_editor) with AWS Secrets Manager login.
 ================================================================================
 
 WHAT IS NEW COMPARED WITH OPS.monitor REV 4
@@ -189,7 +193,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.8.1';
+DECLARE @version varchar(20) = '5.9.0';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -306,6 +310,8 @@ GO
     ,('deadlock_storm_per_hour',       N'10',                             'int',    'issues',     0, N'Deadlocks in the last hour that raise a CRITICAL DEADLOCK_STORM.')
     ,('full_max_age_minutes',          N'1440',                           'int',    'backup',     0, N'Default FULL SLA for newly discovered databases.')
     ,('diff_max_age_minutes',          N'360',                            'int',    'backup',     0, N'Default DIFF/effective data backup SLA for new databases.')
+    ,('diff_backup_enabled',           N'0',                              'bit',    'backup',     0, N'[5.9] Global switch for the DIFF backup check. 0 = OFF for every database (default; per-database checkboxes are kept but ignored). 1 = the per-database diff_backup checkbox decides.')
+    ,('ola_enabled',                   N'0',                              'bit',    'ola',        0, N'[5.9] Global switch for Ola Hallengren monitoring: CommandLog collector, OLA_LOG check (CommandLog errors) and the Ola jobs (DatabaseBackup / DatabaseIntegrityCheck / IndexOptimize / cleanup) in the JOB_SLA check. 0 = OFF (default), 1 = ON. RDS native backup and custom jobs are not affected.')
     ,('log_max_age_minutes',           N'30',                             'int',    'backup',     0, N'Default LOG SLA for new FULL-recovery databases.')
     ,('checkdb_max_age_days',          N'8',                              'int',    'backup',     0, N'Default last-known-good CHECKDB SLA for new databases.')
     ,('rds_task_stuck_hours',          N'4',                              'int',    'backup',     0, N'RDS native backup task CREATED/IN_PROGRESS longer than this = stuck.')
