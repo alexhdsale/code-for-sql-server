@@ -1,0 +1,107 @@
+"""Server profiles and UI preferences.
+
+Stored in %APPDATA%\\MON\\mon_editor.json (Windows) or ~/.config/mon/mon_editor.json.
+Passwords are NEVER written: SQL logins come from AWS Secrets Manager at connect time,
+or are typed in and kept in memory only.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+AUTH_SECRET = "aws_secret"      # SQL login read from AWS Secrets Manager (recommended)
+AUTH_SQL = "sql"                # SQL login typed in (not saved)
+AUTH_WINDOWS = "windows"        # Windows integrated / Kerberos (self-managed AD on RDS)
+AUTH_MODES = {
+    AUTH_SECRET: "AWS Secrets Manager",
+    AUTH_SQL: "SQL login (typed)",
+    AUTH_WINDOWS: "Windows integrated",
+}
+
+
+@dataclass
+class ServerProfile:
+    name: str = "New server"
+    host: str = ""                      # RDS endpoint; empty + secret with 'host' = taken from the secret
+    port: int = 1433
+    database: str = "OPS"
+    auth: str = AUTH_SECRET
+    secret_id: str = ""                 # name or ARN, e.g. rds!db-1234... or prod/sql/ops-mon
+    aws_region: str = "us-east-1"
+    aws_profile: str = ""               # empty = default credential chain (env, SSO cache, instance role)
+    sql_user: str = ""                  # only for AUTH_SQL (password is never stored)
+    encrypt: bool = True
+    trust_server_certificate: bool = True   # RDS certs are signed by the RDS CA, usually not in the Windows store
+    odbc_driver: str = ""               # empty = newest installed "ODBC Driver nn for SQL Server"
+
+    @staticmethod
+    def from_dict(d: dict) -> "ServerProfile":
+        known = {k: d[k] for k in ServerProfile.__dataclass_fields__ if k in d}
+        p = ServerProfile(**known)
+        try:
+            p.port = int(p.port or 1433)
+        except (TypeError, ValueError):
+            p.port = 1433
+        if p.auth not in AUTH_MODES:
+            p.auth = AUTH_SECRET
+        return p
+
+
+@dataclass
+class AppConfig:
+    profiles: list[ServerProfile] = field(default_factory=list)
+    last_profile: str = ""
+    theme: str = "light"                # light (as the PowerShell editor) | dark
+    window_geometry: str = ""
+
+    def profile(self, name: str) -> ServerProfile | None:
+        return next((p for p in self.profiles if p.name == name), None)
+
+    def upsert(self, profile: ServerProfile, old_name: str | None = None) -> None:
+        key = old_name or profile.name
+        for i, p in enumerate(self.profiles):
+            if p.name == key:
+                self.profiles[i] = profile
+                return
+        self.profiles.append(profile)
+
+    def remove(self, name: str) -> None:
+        self.profiles = [p for p in self.profiles if p.name != name]
+
+
+def config_path() -> Path:
+    base = os.environ.get("APPDATA")
+    if base:
+        return Path(base) / "MON" / "mon_editor.json"
+    return Path.home() / ".config" / "mon" / "mon_editor.json"
+
+
+def load_config(path: Path | None = None) -> AppConfig:
+    path = path or config_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return AppConfig()
+    cfg = AppConfig(
+        profiles=[ServerProfile.from_dict(p) for p in raw.get("profiles", []) if isinstance(p, dict)],
+        last_profile=str(raw.get("last_profile", "")),
+        theme=raw.get("theme") if raw.get("theme") in ("dark", "light") else "light",
+        window_geometry=str(raw.get("window_geometry", "")),
+    )
+    return cfg
+
+
+def save_config(cfg: AppConfig, path: Path | None = None) -> None:
+    path = path or config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "profiles": [asdict(p) for p in cfg.profiles],
+        "last_profile": cfg.last_profile,
+        "theme": cfg.theme,
+        "window_geometry": cfg.window_geometry,
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)
