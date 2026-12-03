@@ -1,0 +1,53 @@
+# Builds ops-mon MON Editor (Python) into a single MON-Editor.exe on Windows and publishes it
+# as a GitHub Release, so nobody needs Python on their PC.
+name: MON Editor exe
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ops-mon/tools/mon_editor/**'
+      - '.github/workflows/mon-editor-exe.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ops-mon/tools/mon_editor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller pytest "moto[secretsmanager]"
+      - name: Tests (24, offscreen, no SQL Server / AWS)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests -q
+      - name: Build exe
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name MON-Editor --collect-submodules mon_editor --collect-data botocore --exclude-module tkinter run_app.py
+      - name: Version
+        id: ver
+        shell: bash
+        run: echo "v=$(python -c 'import mon_editor; print(mon_editor.__version__)')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MON-Editor-${{ steps.ver.outputs.v }}
+          path: ops-mon/tools/mon_editor/dist/MON-Editor.exe
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mon-editor-v${{ steps.ver.outputs.v }}-${{ github.run_number }}
+          name: MON Editor ${{ steps.ver.outputs.v }} (build ${{ github.run_number }})
+          make_latest: true
+          files: ops-mon/tools/mon_editor/dist/MON-Editor.exe
+          body: |
+            OPS.mon MON Editor ${{ steps.ver.outputs.v }} for Windows - single file, no Python needed.
+            Needs Microsoft ODBC Driver 18 (or 17) for SQL Server (SSMS 19+ installs it).
+            Download MON-Editor.exe, run it. If SmartScreen warns: More info -> Run anyway (unsigned build).
+            Built from ${{ github.sha }}; 24 tests passed on windows-latest.
