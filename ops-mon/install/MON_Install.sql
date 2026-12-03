@@ -1,10 +1,43 @@
+/* ==================================================================================================
+   SERVER LABEL  [5.11]  - the name shown in every mail subject, e.g. [MS-APP-PROD].
+   * Server that already runs OPS.mon: NOTHING to change - its current server_label is kept.
+   * NEW server (no OPS.mon yet): put its name on the next line, then run the script.
+   The installer never overwrites an existing label, mail profile or recipients, so the same file can be
+   re-run on every server. Change a label later with:
+       UPDATE OPS.mon.Setting SET setting_value = N'<name>' WHERE setting_name = 'server_label';
+   ================================================================================================== */
+DECLARE @NewServerLabel nvarchar(128) = N'';      /* <<< new server only, e.g. N'MS-APP-PROD' */
+
+DECLARE @label nvarchar(128) = NULL, @src nvarchar(40) = NULL;
+IF DB_ID(N'OPS') IS NOT NULL AND OBJECT_ID(N'OPS.mon.Setting', N'U') IS NOT NULL
+    EXEC sys.sp_executesql N'SELECT @l = NULLIF(LTRIM(RTRIM(setting_value)), N'''') FROM OPS.mon.Setting WHERE setting_name = N''server_label'';',
+                           N'@l nvarchar(128) OUTPUT', @l = @label OUTPUT;
+IF @label IS NOT NULL SET @src = N'kept from OPS.mon.Setting';
+ELSE IF NULLIF(LTRIM(RTRIM(@NewServerLabel)), N'') IS NOT NULL
+    SELECT @label = LTRIM(RTRIM(@NewServerLabel)), @src = N'new - from @NewServerLabel';
+
+IF @label IS NULL
+BEGIN
+    DECLARE @srv nvarchar(128) = @@SERVERNAME;
+    RAISERROR(N'OPS.mon has no server_label on %s yet. Create it first: set @NewServerLabel at the top of this script (e.g. N''MS-APP-PROD'') and run it again. Nothing was changed.', 16, 1, @srv);
+    SET NOEXEC ON;          /* stops the rest of the script; the last line switches it back off */
+END
+ELSE
+BEGIN
+    EXEC sys.sp_set_session_context @key = N'mon_server_label', @value = @label;
+    PRINT CONCAT(N'server_label = ''', @label, N''' (', @src, N').',
+                 CASE WHEN @src LIKE N'kept%' AND @NewServerLabel <> N'' AND @NewServerLabel <> @label
+                      THEN CONCAT(N' @NewServerLabel ''', @NewServerLabel, N''' ignored - the server already has a label.') ELSE N'' END);
+END;
+GO
+
 /*
 ================================================================================
     MON  -  SQL Server Operational Monitoring & Change-Only Email Delivery
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.10.1 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.11.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -61,6 +94,11 @@
              5.10.1: quieter install output - the mail_profile check no longer reads msdb.dbo.sysmail_profile
                     (denied to the RDS master user) only when allowed, otherwise asks
                     msdb.dbo.sysmail_help_principalprofile_sp quietly. Install-OpsMon.ps1 hides the 8153 warnings.
+             5.11.0: re-runnable on every server - the installer keeps the server's existing server_label (asks
+                    for @NewServerLabel at the top only when there is none), and no longer re-applies mail_profile /
+                    alert_recipients / report_recipients. Lighter on busy servers: the session runs with
+                    DEADLOCK_PRIORITY LOW, an upgrade skips the full error-log read and the forced backup-inventory
+                    rebuild (the engine does them in its next cycles), each install step prints its duration.
 ================================================================================
 
 WHAT IS NEW COMPARED WITH OPS.monitor REV 4
@@ -145,6 +183,7 @@ SET ANSI_WARNINGS ON;
 SET ARITHABORT ON;
 SET CONCAT_NULL_YIELDS_NULL ON;
 SET NUMERIC_ROUNDABORT OFF;
+SET DEADLOCK_PRIORITY LOW;      /* [5.11] never win a deadlock against application sessions */
 GO
 
 /* ---------- Pre-flight: SQL Server 2016 SP2 (13.0.5026) or later ---------- */
@@ -204,7 +243,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.10.1';
+DECLARE @version varchar(20) = '5.11.0';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -283,18 +322,18 @@ END;
 GO
 
 /*
-   Seed. force_update = 1 rows are deployment identity values that this
-   installer re-applies every time; everything else is inserted only when
-   missing, so DBA overrides survive re-installation.
+   Seed. Every value is inserted only when missing, so per-server values (server_label, mail profile,
+   recipients) and DBA overrides survive re-installation [5.11: nothing is force-applied any more].
+   server_label comes from the label step at the top of the script (session context).
 */
 ;WITH Seed AS
 (
     SELECT * FROM (VALUES
     /* name                            value                              type      category     force  description */
-     ('server_label',                  N'MS-APP-STG',                     'text',   'identity',   1, N'Display name used in subjects and headers.')
-    ,('mail_profile',                  N'Notifications',                  'text',   'identity',   1, N'Database Mail profile.')
-    ,('alert_recipients',              N'aleksey_kokit@miopartners.com',  'text',   'identity',   1, N'Recipients of immediate alert mail (semicolon separated).')
-    ,('report_recipients',             N'aleksey_kokit@miopartners.com',  'text',   'identity',   1, N'Recipients of the daily digest / weekly heartbeat.')
+     ('server_label',                  CONVERT(nvarchar(4000), SESSION_CONTEXT(N'mon_server_label')), 'text', 'identity', 0, N'Display name used in subjects and headers.')
+    ,('mail_profile',                  N'Notifications',                  'text',   'identity',   0, N'Database Mail profile.')
+    ,('alert_recipients',              N'aleksey_kokit@miopartners.com',  'text',   'identity',   0, N'Recipients of immediate alert mail (semicolon separated).')
+    ,('report_recipients',             N'aleksey_kokit@miopartners.com',  'text',   'identity',   0, N'Recipients of the daily digest / weekly heartbeat.')
     ,('display_time_zone',             N'Eastern Standard Time',          'text',   'identity',   0, N'Windows time-zone name used for display and the digest hour (DST aware).')
     ,('display_time_zone_label',       N'ET',                             'text',   'identity',   0, N'Short label printed after local times.')
     ,('blocking_sample_retention_days',N'30',                             'int',    'issues',     0, N'Retention for mon.BlockingSample chain rows (bulky).')
@@ -8148,17 +8187,27 @@ UPDATE mon.AgentFailure SET message = mon.fn_CleanAgentMessage(message) WHERE me
 UPDATE mon.AgentJobRun  SET message = mon.fn_CleanAgentMessage(message) WHERE message LIKE N'%Message 8153%';
 
 EXEC mon.usp_SyncPolicies;
+DECLARE @tc datetime2(3) = SYSUTCDATETIME();
 EXEC mon.usp_CollectDatabaseState;
 EXEC mon.usp_CollectBackups;
 EXEC mon.usp_CollectAgent;
 IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1 EXEC mon.usp_CollectOlaCommandLog;   /* [5.9] opt-in */
 ELSE DELETE mon.ComponentStatus WHERE component_name IN ('OLA_COMMANDLOG', 'OLA_DISCOVERY');
-EXEC mon.usp_CollectEvents @ReadErrorLog = 1;
+PRINT CONCAT(N'initial collection: databases / backups / agent ', DATEDIFF(MILLISECOND, @tc, SYSUTCDATETIME()) / 1000.0, N' s');
+DECLARE @upgrade bit = CASE WHEN EXISTS (SELECT 1 FROM mon.ReleaseHistory WHERE status = 'COMPLETED') THEN 1 ELSE 0 END;
+DECLARE @t0 datetime2(3) = SYSUTCDATETIME();
+/* [5.11] upgrade: skip the full error-log read (the engine reads it within errorlog_interval_minutes) */
+EXEC mon.usp_CollectEvents @ReadErrorLog = @upgrade ^ 1;
+PRINT CONCAT(N'initial collection: events ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_CollectPerf;
 EXEC mon.usp_CollectTempdb;
 EXEC mon.usp_CaptureBlocking;
-EXEC mon.usp_SnapshotBackupInventory @Force = 1;
+PRINT CONCAT(N'initial collection: perf / tempdb / blocking ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
+/* [5.11] upgrade: the daily backup inventory already exists - no forced rebuild over msdb history */
+EXEC mon.usp_SnapshotBackupInventory @Force = @upgrade ^ 1;
+PRINT CONCAT(N'initial collection: backup inventory ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_EvaluateIssues @Scope = 'ALL';
+PRINT CONCAT(N'initial collection: evaluate issues ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s');
 EXEC mon.usp_SetComponentStatus 'ENGINE_CYCLE', 1, NULL;
 
 /*
@@ -8616,4 +8665,7 @@ GO
 SELECT TOP (10) release_id, version, status, started_utc, finished_utc, prev_version, installed_by, host_name,
        selftest_errors, selftest_warnings, notes
 FROM mon.ReleaseHistory ORDER BY release_id DESC;
+GO
+
+SET NOEXEC OFF;   /* [5.11] the session is usable again even when a pre-flight check stopped the script */
 GO
