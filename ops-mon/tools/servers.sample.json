@@ -1,0 +1,8 @@
+[
+  { "name": "MS-APP-STG",         "endpoint": "ms-app-stg.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com",         "port": 1433,
+    "server_label": "MS-APP-STG",         "auth": "secret", "secret_id": "stg/sql/opsmon",  "aws_profile": "", "aws_region": "us-east-1" },
+  { "name": "FIN-SHARED-WEB-STG", "endpoint": "fin-shared-web-stg.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com", "port": 1433,
+    "server_label": "FIN-SHARED-WEB-STG", "auth": "sql" },
+  { "name": "MS-APP-PROD",        "endpoint": "ms-app-prod.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com",        "port": 1433,
+    "server_label": "MS-APP-PROD",        "auth": "secret", "secret_id": "prod/sql/opsmon", "aws_profile": "", "aws_region": "us-east-1" }
+]
