@@ -306,6 +306,18 @@ BEGIN
         SET @errors = CONCAT(@errors, N' Storage: ', ERROR_MESSAGE());
     END CATCH;
 
+    /* [5.10] I/O counters every collect cycle for the sustained-pressure check (IOLAT); kept 3 hours. */
+    BEGIN TRY
+        INSERT mon.FileStatsRecent(sample_utc, database_id, file_id, num_reads, io_stall_read_ms, num_writes, io_stall_write_ms)
+        SELECT @now, vfs.database_id, vfs.file_id, vfs.num_of_reads, vfs.io_stall_read_ms, vfs.num_of_writes, vfs.io_stall_write_ms
+        FROM sys.dm_io_virtual_file_stats(NULL, NULL) AS vfs
+        WHERE NOT EXISTS (SELECT 1 FROM mon.FileStatsRecent AS x WHERE x.sample_utc = @now);
+        DELETE FROM mon.FileStatsRecent WHERE sample_utc < DATEADD(HOUR, -3, @now);
+    END TRY
+    BEGIN CATCH
+        SET @errors = CONCAT(@errors, N' File stats: ', ERROR_MESSAGE());
+    END CATCH;
+
     /* Hourly cumulative snapshots; deltas are computed at report / evaluation time. */
     IF NOT EXISTS (SELECT 1 FROM mon.WaitStatsSnapshot WHERE snapshot_utc > DATEADD(MINUTE, -55, @now))
     BEGIN

@@ -451,3 +451,21 @@ BEGIN
     WHERE r.status <> 'OFF';
 END;
 GO
+
+/* [5.10] IOLAT is one server-level issue now (IOLAT:SERVER). Close the old per-file issues (IOLAT:<db>:<file>)
+   silently - they were not resolved, the check just changed shape - so the upgrade sends no RESOLVED mail. */
+BEGIN TRY
+    DECLARE @iochg TABLE(issue_id bigint, old_sev varchar(10));
+    UPDATE t SET t.is_active = 0, t.resolved_utc = SYSUTCDATETIME(), t.close_type = 'DISABLED'
+    OUTPUT inserted.issue_id, deleted.severity INTO @iochg(issue_id, old_sev)
+    FROM mon.Issue AS t
+    WHERE t.is_active = 1 AND t.issue_key LIKE N'IOLAT:%' AND t.issue_key <> N'IOLAT:SERVER';
+    INSERT mon.IssueChange(issue_id, change_type, old_severity, new_severity, change_utc, alert_status, alert_utc)
+    SELECT c.issue_id, 'EXPIRED', c.old_sev, NULL, SYSUTCDATETIME(), 'SKIPPED', SYSUTCDATETIME() FROM @iochg AS c;
+    DECLARE @io_closed int = @@ROWCOUNT;
+    IF @io_closed > 0 PRINT CONCAT(N'5.10: closed ', @io_closed, N' old per-file I/O latency issue(s) silently (IOLAT is one server-level issue now).');
+END TRY
+BEGIN CATCH
+    PRINT CONCAT(N'5.10: old IOLAT issues not closed: ', ERROR_MESSAGE());
+END CATCH;
+GO

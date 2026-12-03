@@ -863,24 +863,93 @@ BEGIN
             FROM S
             WHERE S.rn = 1 AND S.available_bytes * 100.0 / NULLIF(S.total_bytes, 0) < @st_warn;
 
-            /* I/O latency over the last hourly interval. */
-            DECLARE @s1 datetime2(0) = (SELECT MAX(snapshot_utc) FROM mon.FileStatsSnapshot);
-            DECLARE @s0 datetime2(0) = (SELECT MAX(snapshot_utc) FROM mon.FileStatsSnapshot WHERE snapshot_utc < @s1);
-            IF @s1 >= DATEADD(MINUTE, -90, @now) AND @s0 >= DATEADD(MINUTE, -150, @s1)
-                INSERT #Issue(issue_key, category, severity, is_event, database_name, title, detail)
-                SELECT CONCAT(N'IOLAT:', b.database_id, N':', b.file_id), 'PERF', 'WARNING', 0, b.database_name,
-                       CONCAT(N'Slow I/O on ', b.database_name, N' (', b.logical_name, N'): read ',
-                              ISNULL(CONVERT(nvarchar(20), d.rd_ms), N'-'), N' ms, write ', ISNULL(CONVERT(nvarchar(20), d.wr_ms), N'-'), N' ms'),
-                       CONCAT(N'Last hour: ', d.rd, N' reads, ', d.wr, N' writes on ', b.type_desc,
-                              N' file. Check RDS ReadLatency/WriteLatency, EBS throughput/IOPS limits and burst balance.')
-                FROM mon.FileStatsSnapshot AS b
-                JOIN mon.FileStatsSnapshot AS a ON a.snapshot_utc = @s0 AND a.database_id = b.database_id AND a.file_id = b.file_id
-                CROSS APPLY (SELECT b.num_reads - a.num_reads AS rd, b.num_writes - a.num_writes AS wr,
-                                    CONVERT(decimal(9,1), (b.io_stall_read_ms - a.io_stall_read_ms) * 1.0 / NULLIF(b.num_reads - a.num_reads, 0)) AS rd_ms,
-                                    CONVERT(decimal(9,1), (b.io_stall_write_ms - a.io_stall_write_ms) * 1.0 / NULLIF(b.num_writes - a.num_writes, 0)) AS wr_ms) AS d
-                WHERE b.snapshot_utc = @s1
-                  AND d.rd >= 0 AND d.wr >= 0
-                  AND ((d.rd >= @io_min AND d.rd_ms >= @io_ms) OR (d.wr >= @io_min AND d.wr_ms >= @io_ms));
+            /* [5.10] I/O latency: ONE server-level issue, only for SUSTAINED storage pressure.
+               An interval (two consecutive collect samples) is "under pressure" when any monitored file did at least
+               io_pressure_min_ios reads (or writes) at io_latency_warn_ms or more per I/O. IOLAT opens when such
+               intervals run back to back for io_pressure_minutes, and stays open io_pressure_hold_minutes after the
+               last one (burst - pause - burst = one alert). Title / numbers update silently while it is open. */
+            DECLARE @iop_min int  = ISNULL(mon.fn_SettingInt('io_pressure_minutes'), 5),
+                    @iop_ios int  = ISNULL(mon.fn_SettingInt('io_pressure_min_ios'), 100),
+                    @iop_hold int = ISNULL(mon.fn_SettingInt('io_pressure_hold_minutes'), 15);
+            IF @iop_min < 1 SET @iop_min = 1;
+
+            CREATE TABLE #IoF (t0 datetime2(0), t1 datetime2(0), database_id int, file_id int,
+                               rd bigint, wr bigint, srd bigint, swr bigint, hot bit);
+            ;WITH S AS (SELECT DISTINCT sample_utc FROM mon.FileStatsRecent
+                        WHERE sample_utc >= DATEADD(MINUTE, -(@iop_hold + @iop_min + 30), @now)),
+                  I AS (SELECT LAG(sample_utc) OVER (ORDER BY sample_utc) AS t0, sample_utc AS t1 FROM S)
+            INSERT #IoF(t0, t1, database_id, file_id, rd, wr, srd, swr, hot)
+            SELECT I.t0, I.t1, b.database_id, b.file_id, d.rd, d.wr, d.srd, d.swr,
+                   CASE WHEN (d.rd >= @iop_ios AND d.srd >= CONVERT(bigint, @io_ms) * d.rd)
+                          OR (d.wr >= @iop_ios AND d.swr >= CONVERT(bigint, @io_ms) * d.wr) THEN 1 ELSE 0 END
+            FROM I
+            JOIN mon.FileStatsRecent AS b ON b.sample_utc = I.t1
+            JOIN mon.FileStatsRecent AS a ON a.sample_utc = I.t0 AND a.database_id = b.database_id AND a.file_id = b.file_id
+            CROSS APPLY (SELECT b.num_reads - a.num_reads AS rd, b.num_writes - a.num_writes AS wr,
+                                b.io_stall_read_ms - a.io_stall_read_ms AS srd, b.io_stall_write_ms - a.io_stall_write_ms AS swr) AS d
+            WHERE I.t0 IS NOT NULL
+              AND DATEDIFF(MINUTE, I.t0, I.t1) <= 20                           /* engine gap: not one interval */
+              AND d.rd >= 0 AND d.wr >= 0                                       /* counters reset by a restart */
+              AND mon.fn_IsCheckEnabled(N'IOLAT:SERVER', DB_NAME(b.database_id)) = 1
+              AND NOT EXISTS (SELECT 1 FROM mon.vw_DatabaseCheckFlat AS f
+                              WHERE f.database_name = DB_NAME(b.database_id) AND f.check_code = 'IOLAT' AND f.is_enabled = 0);
+
+            ;WITH V AS (SELECT t0, t1, MAX(CONVERT(int, hot)) AS hot FROM #IoF GROUP BY t0, t1),
+                  G AS (SELECT V.*, ROW_NUMBER() OVER (ORDER BY t1) - ROW_NUMBER() OVER (PARTITION BY hot ORDER BY t1) AS grp FROM V),
+                  R AS (SELECT MIN(t0) AS p0, MAX(t1) AS p1 FROM G WHERE hot = 1 GROUP BY grp)
+            SELECT TOP (1) R.p0, R.p1, CASE WHEN R.p1 = (SELECT MAX(t1) FROM V) THEN 1 ELSE 0 END AS ongoing
+            INTO #IoRun
+            FROM R
+            WHERE DATEDIFF(SECOND, R.p0, R.p1) >= @iop_min * 60 - 30          /* sampling jitter */
+              AND R.p1 >= DATEADD(MINUTE, -@iop_hold, @now)
+            ORDER BY R.p1 DESC;
+
+            IF EXISTS (SELECT 1 FROM #IoRun)
+            BEGIN
+                DECLARE @iop0 datetime2(0), @iop1 datetime2(0), @iop_on bit;
+                SELECT @iop0 = p0, @iop1 = p1, @iop_on = ongoing FROM #IoRun;
+
+                /* per file over the pressure window, worst first */
+                SELECT TOP (5) DB_NAME(f.database_id) AS db, ISNULL(mf.name, CONCAT(N'file ', f.file_id)) AS lname, mf.type_desc,
+                       SUM(f.rd) AS rd, SUM(f.wr) AS wr,
+                       CONVERT(decimal(9,0), SUM(f.srd) * 1.0 / NULLIF(SUM(f.rd), 0)) AS rd_ms,
+                       CONVERT(decimal(9,0), SUM(f.swr) * 1.0 / NULLIF(SUM(f.wr), 0)) AS wr_ms
+                INTO #IoTop
+                FROM #IoF AS f
+                LEFT JOIN sys.master_files AS mf ON mf.database_id = f.database_id AND mf.file_id = f.file_id
+                WHERE f.t0 >= @iop0 AND f.t1 <= @iop1
+                GROUP BY f.database_id, f.file_id, mf.name, mf.type_desc
+                HAVING MAX(CONVERT(int, f.hot)) = 1
+                ORDER BY (SELECT MAX(x) FROM (VALUES (SUM(f.srd) * 1.0 / NULLIF(SUM(f.rd), 0)), (SUM(f.swr) * 1.0 / NULLIF(SUM(f.wr), 0))) AS m(x)) DESC;
+
+                DECLARE @io_files nvarchar(2000) = N'', @io_dbs nvarchar(400) = N'', @io_rd decimal(9,0), @io_wr decimal(9,0);
+                SELECT @io_rd = MAX(rd_ms), @io_wr = MAX(wr_ms) FROM #IoTop;
+                SELECT @io_files = @io_files + CONCAT(CASE WHEN @io_files <> N'' THEN N'; ' ELSE N'' END,
+                                                      t.db, N' (', t.lname, N', ', LOWER(ISNULL(t.type_desc, N'?')), N'): read ',
+                                                      ISNULL(CONVERT(nvarchar(20), t.rd_ms), N'-'), N' ms x ', t.rd,
+                                                      N', write ', ISNULL(CONVERT(nvarchar(20), t.wr_ms), N'-'), N' ms x ', t.wr)
+                FROM #IoTop AS t ORDER BY t.db, t.lname;
+                SELECT @io_dbs = @io_dbs + CONCAT(CASE WHEN @io_dbs <> N'' THEN N', ' ELSE N'' END, x.db)
+                FROM (SELECT DISTINCT db FROM #IoTop) AS x ORDER BY x.db;
+
+                INSERT #Issue(issue_key, category, severity, is_event, database_name, title, detail, first_seen)
+                VALUES (N'IOLAT:SERVER', 'PERF', 'WARNING', 0,
+                        (SELECT CASE WHEN COUNT(DISTINCT db) = 1 THEN MAX(db) END FROM #IoTop),
+                        LEFT(CONCAT(N'Slow storage for ', mon.fn_Duration(DATEDIFF(SECOND, @iop0, @iop1)),
+                                    CASE WHEN @iop_on = 1 THEN N' (still slow)' ELSE N' (recovered)' END,
+                                    N': up to ', ISNULL(CONVERT(nvarchar(20), @io_rd), N'-'), N' ms read / ',
+                                    ISNULL(CONVERT(nvarchar(20), @io_wr), N'-'), N' ms write - ', @io_dbs), 400),
+                        LEFT(CONCAT(N'Disk reads or writes took ', @io_ms, N' ms or more per I/O (healthy: under 10-20 ms) from ',
+                                    mon.fn_FmtLocal(@iop0, @tz), N' to ', mon.fn_FmtLocal(@iop1, @tz),
+                                    CASE WHEN @iop_on = 1 THEN N' and it is still going on' ELSE N'' END,
+                                    N'. Queries on these files wait for the disk. Slowest files: ', @io_files,
+                                    N'. What to check: RDS CloudWatch ReadLatency / WriteLatency / DiskQueueDepth and the IOPS / throughput limit',
+                                    N' of the volume (gp2 burst balance) for that time; heavy jobs running then (index rebuild, ETL load, backup). ',
+                                    N'Limits: io_latency_warn_ms = ', @io_ms, N', io_pressure_minutes = ', @iop_min, N'.'), 4000),
+                        @iop0);
+                DROP TABLE #IoTop;
+            END;
+            DROP TABLE #IoRun; DROP TABLE #IoF;
 
             IF EXISTS (SELECT 1 FROM #CompOk WHERE component_name = 'PERF')
                 INSERT #Scope VALUES ('PERF');
@@ -934,7 +1003,7 @@ BEGIN
             INSERT #Issue(issue_key, category, severity, is_event, database_name, title, detail, event_utc)
             SELECT CONCAT(N'RCSI:', c.database_name, N':', CONVERT(varchar(19), c.change_utc, 126)), 'TEMPDB', 'WARNING', 1, c.database_name,
                    CONCAT(N'READ COMMITTED SNAPSHOT switched ', CASE WHEN c.is_on = 1 THEN N'ON' ELSE N'OFF' END, N' for ', c.database_name),
-                   CONCAT(N'Detected ', mon.fn_FmtLocal(c.change_utc, @tz), N'. The cutover is recorded in mon.RcsiCutover; the daily "MON - TempDB RCSI" email compares tempdb before and after it. ',
+                   CONCAT(N'Detected ', mon.fn_FmtLocal(c.change_utc, @tz), N'. The cutover is recorded in mon.RcsiCutover; see EXEC OPS.mon.usp_ShowTempdb for tempdb before and after it. ',
                           N'Wrong time? EXEC OPS.mon.usp_SetRcsiCutover @Database = N''', c.database_name, N''', @EnabledLocal = ''YYYY-MM-DD HH:MM'';'),
                    c.change_utc
             FROM mon.RcsiCutover AS c

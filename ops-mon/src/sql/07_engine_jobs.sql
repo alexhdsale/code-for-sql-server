@@ -229,7 +229,7 @@ BEGIN
     BEGIN TRY EXEC mon.usp_EvaluateIssues @Scope = 'WATCHDOG'; END TRY BEGIN CATCH END CATCH;
     BEGIN TRY EXEC mon.usp_SendAlerts;                         END TRY BEGIN CATCH END CATCH;
     BEGIN TRY EXEC mon.usp_RunScheduledEmails;                 END TRY BEGIN CATCH END CATCH;   /* [5.6] summary + full report schedule */
-    BEGIN TRY EXEC mon.usp_RunTempdbReport;                    END TRY BEGIN CATCH END CATCH;   /* [5.8] daily "MON - TempDB RCSI" email */
+    BEGIN TRY EXEC mon.usp_RunTempdbReport;                    END TRY BEGIN CATCH END CATCH;   /* [5.10] daily "tempdb check" - mails only when something needs attention */
     IF DATEPART(HOUR, SYSUTCDATETIME()) % 6 = 0
     BEGIN
         BEGIN TRY EXEC mon.usp_Purge; END TRY BEGIN CATCH END CATCH;
@@ -324,7 +324,7 @@ DECLARE @owner sysname = SUSER_SNAME(),
         @cmd nvarchar(max) = N'SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON;
 SET ARITHABORT ON; SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF;
 EXEC mon.usp_RunHourly;',
-        @desc nvarchar(512) = N'OPS.mon hourly: engine watchdog (alerts if MON - Engine stops), scheduled summary and full report emails (mon.Setting summary_* / full_report_*), daily MON - TempDB RCSI email (tempdb_report_*), history purge every 6 h.';
+        @desc nvarchar(512) = N'OPS.mon hourly: engine watchdog (alerts if MON - Engine stops), scheduled summary and full report emails (mon.Setting summary_* / full_report_*), daily tempdb check email when needed (tempdb_report_*), history purge every 6 h.';
 
 IF NOT EXISTS (SELECT 1 FROM dbo.sysjobs WHERE name = @job)
 BEGIN
@@ -467,7 +467,7 @@ GO
         UPDATE OPS.mon.Setting SET setting_value = N'0' WHERE setting_name = 'engine_enabled';   -- stops within 30 s
         UPDATE OPS.mon.Setting SET setting_value = N'1' WHERE setting_name = 'engine_enabled';   -- next minute
 
- 8. tempdb / RCSI (rev 5.8): the daily "MON - TempDB RCSI" email compares tempdb before and after RCSI.
+ 8. tempdb (rev 5.10): the daily "tempdb check" mails only when something needs attention (tempdb_report_mode).
         EXEC OPS.mon.usp_SendTempdbReport @PreviewOnly = 1;                         -- html only
         EXEC OPS.mon.usp_SendTempdbReport @Force = 1;                               -- send now (yesterday)
         EXEC OPS.mon.usp_SetRcsiCutover @Database = N'YourDb', @EnabledLocal = '2026-10-20 22:00', @Note = N'CHG-1234';

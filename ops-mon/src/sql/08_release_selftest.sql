@@ -151,7 +151,7 @@ BEGIN
                  (N'mon.usp_ShowOlaLog'), (N'mon.usp_ShowEmailStats'),
                  (N'mon.usp_SendSummary'), (N'mon.usp_RunScheduledEmails'), (N'mon.usp_AckIssue'), (N'mon.usp_ResolveIssue'), (N'mon.usp_ShowDataRetention'),
                  (N'mon.TempdbSample'), (N'mon.TempdbDaily'), (N'mon.RcsiCutover'), (N'mon.usp_CollectTempdb'), (N'mon.usp_SnapshotTempdbDaily'),
-                 (N'mon.usp_SendTempdbReport'), (N'mon.usp_RunTempdbReport'), (N'mon.usp_SetRcsiCutover'), (N'mon.usp_ShowTempdb')) AS r(n);
+                 (N'mon.usp_SendTempdbReport'), (N'mon.usp_RunTempdbReport'), (N'mon.FileStatsRecent'), (N'mon.usp_SetRcsiCutover'), (N'mon.usp_ShowTempdb')) AS r(n);
 
     /* 2. Every view in [mon] binds (cheap, no side effects) */
     DECLARE v CURSOR LOCAL FAST_FORWARD FOR

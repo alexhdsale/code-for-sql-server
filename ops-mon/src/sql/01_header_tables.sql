@@ -4,7 +4,7 @@
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.9.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.10.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -50,6 +50,14 @@
                     database) and ola_enabled = 0 (Ola Hallengren CommandLog collector, OLA_LOG check and the
                     Ola jobs in the maintenance-job SLA check OFF). Applied on upgrade too; 1 = back on.
                     New Python Check Editor (tools/mon_editor) with AWS Secrets Manager login.
+             5.10.0: fewer, clearer mails. I/O latency (IOLAT) is ONE server-level issue that opens only when
+                    storage stays under pressure (any file >= io_latency_warn_ms, default 200 ms, for at least
+                    io_pressure_minutes, default 5) and stays open io_pressure_hold_minutes after it clears (no
+                    flapping); 5-minute file-stat deltas in mon.FileStatsRecent. The daily tempdb email is sent
+                    only when something needs attention (tempdb_report_mode = issues) and explains each finding
+                    in plain words (what happened / why it matters / what to do); the before/after RCSI section
+                    and the baseline tables are gone. Fix: TEMPDB collector "Arithmetic overflow ... int" in
+                    sys.dm_tran_top_version_generators on a large version store (falls back to per-database sizes).
 ================================================================================
 
 WHAT IS NEW COMPARED WITH OPS.monitor REV 4
@@ -193,7 +201,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.9.0';
+DECLARE @version varchar(20) = '5.10.0';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -335,8 +343,11 @@ GO
     ,('tempdb_used_warn_pct',          N'80',                             'int',    'capacity',   0, N'tempdb used % of allocated -> WARNING.')
     ,('cpu_warn_pct',                  N'85',                             'int',    'perf',       0, N'Average SQL CPU over the last 15 minutes -> WARNING.')
     ,('cpu_crit_pct',                  N'95',                             'int',    'perf',       0, N'Average SQL CPU over the last 15 minutes -> CRITICAL.')
-    ,('io_latency_warn_ms',            N'50',                             'int',    'perf',       0, N'Average read or write latency per file over the last hour -> WARNING.')
-    ,('io_latency_min_ios',            N'1000',                           'int',    'perf',       0, N'Minimum I/Os in the hour before latency is judged.')
+    ,('io_latency_warn_ms',            N'200',                            'int',    'perf',       0, N'[5.10] Storage I/O pressure: average read OR write latency of a database file (ms per I/O) at or above this, sustained for io_pressure_minutes -> one server-level WARNING (IOLAT). Also the "slow" mark in the daily digest.')
+    ,('io_latency_min_ios',            N'1000',                           'int',    'perf',       0, N'Daily digest only: minimum I/Os per hour before a file''s latency is shown.')
+    ,('io_pressure_minutes',           N'5',                              'int',    'perf',       0, N'[5.10] Minutes the I/O latency must stay at/above io_latency_warn_ms before IOLAT opens (measured every collect_interval_minutes).')
+    ,('io_pressure_min_ios',           N'100',                            'int',    'perf',       0, N'[5.10] Minimum reads (or writes) of a file in one collect interval before its latency counts - ignores a handful of slow I/Os on an idle file.')
+    ,('io_pressure_hold_minutes',      N'15',                             'int',    'perf',       0, N'[5.10] IOLAT stays open this long after the pressure ends, so a burst-pause-burst pattern is one alert, not many.')
     ,('failed_login_warn_per_hour',    N'25',                             'int',    'security',   0, N'Failed logins in the last hour -> WARNING.')
     ,('collector_stale_minutes',       N'15',                             'int',    'self',       0, N'No successful full cycle for N minutes -> CRITICAL (watchdog).')
     ) AS v(setting_name, setting_value, value_type, category, force_update, description)
@@ -352,6 +363,33 @@ WHEN MATCHED AND (s.force_update = 1 OR t.description <> s.description OR t.cate
                category      = s.category,
                modified_utc  = SYSUTCDATETIME(),
                modified_by   = ORIGINAL_LOGIN();
+GO
+
+/* [5.10] one-time: the old I/O default (50 ms over an hour, per file) mailed on every busy hour. Move a
+   never-changed 50 to the new 200 ms "sustained pressure" default; a value set by hand is kept. */
+IF NOT EXISTS (SELECT 1 FROM mon.ReleaseHistory WHERE version = '5.10.0' AND status = 'COMPLETED')
+BEGIN
+    UPDATE mon.Setting SET setting_value = N'200', modified_utc = SYSUTCDATETIME(), modified_by = ORIGINAL_LOGIN()
+    WHERE setting_name = 'io_latency_warn_ms' AND setting_value = N'50';
+    IF @@ROWCOUNT > 0 PRINT N'5.10: io_latency_warn_ms 50 -> 200 ms (sustained for io_pressure_minutes = 5).';
+END;
+GO
+
+/* [5.10] per-file cumulative I/O counters at every collect cycle (kept 3 hours) - IOLAT works on these deltas */
+IF OBJECT_ID(N'mon.FileStatsRecent', N'U') IS NULL
+BEGIN
+    CREATE TABLE mon.FileStatsRecent
+    (
+        sample_utc         datetime2(0)  NOT NULL,
+        database_id        int           NOT NULL,
+        file_id            int           NOT NULL,
+        num_reads          bigint        NOT NULL,
+        io_stall_read_ms   bigint        NOT NULL,
+        num_writes         bigint        NOT NULL,
+        io_stall_write_ms  bigint        NOT NULL,
+        CONSTRAINT PK_mon_FileStatsRecent PRIMARY KEY (sample_utc, database_id, file_id)
+    );
+END;
 GO
 
 /* [5.8] Deploying the same script on another instance: the forced mail_profile ('Notifications') may not

@@ -33,7 +33,7 @@
      TEMPDB_GROWTH  tempdb autogrew >= tempdb_growth_warn_per_hour times in the last hour.
      RCSI           RCSI switched ON / OFF for a database (event; the cutover is recorded).
 
-   Email: "MON - TempDB RCSI", separate from the digest (06c_tempdb_report.sql).
+   Email: daily "tempdb check", only when something needs attention (06c_tempdb_report.sql, rev 5.10).
    ============================================================================= */
 USE [OPS];
 GO
@@ -52,15 +52,26 @@ FROM (VALUES
     ('vs_tran_warn_minutes',         N'30',   'int',  'tempdb', N'A transaction holding the version store (sys.dm_tran_active_snapshot_database_transactions) longer than this -> WARNING.'),
     ('vs_tran_crit_minutes',         N'120',  'int',  'tempdb', N'... longer than this -> CRITICAL (the version store cannot be cleaned up behind it).'),
     ('tempdb_growth_warn_per_hour',  N'10',   'int',  'tempdb', N'tempdb autogrowth events in the last hour that raise a WARNING (check TEMPDB_GROWTH).'),
-    ('rcsi_compare_days',            N'7',    'int',  'tempdb', N'Days before the RCSI cutover used as the "before" window in the TempDB RCSI report (after = everything since the cutover).'),
-    ('tempdb_report_enabled',        N'1',    'bit',  'email',  N'1 = send the daily "MON - TempDB RCSI" email (separate from the digest).'),
-    ('tempdb_report_hours_local',    N'8',    'text', 'email',  N'Local hours (comma list, 0-23) when the TempDB RCSI email is sent.'),
-    ('tempdb_report_weekdays',       N'1,2,3,4,5,6,7', 'text', 'email', N'ISO weekdays for the TempDB RCSI email (1 = Monday ... 7 = Sunday).'),
-    ('tempdb_report_recipients',     N'',     'text', 'email',  N'Recipients of the TempDB RCSI email. Empty = report_recipients.'),
+    ('rcsi_compare_days',            N'7',    'int',  'tempdb', N'Days before an RCSI cutover kept for comparison in usp_ShowTempdb (not used by the email since 5.10).'),
+    ('tempdb_report_enabled',        N'1',    'bit',  'email',  N'1 = the daily "tempdb check" email is on (see tempdb_report_mode). 0 = never.'),
+    ('tempdb_report_mode',           N'issues', 'text', 'email', N'[5.10] issues = send the daily tempdb email only when yesterday had something that needs attention (default); always = every day.'),
+    ('tempdb_latency_warn_ms',       N'20',   'int',  'tempdb', N'[5.10] tempdb read or write latency (daily average, ms per I/O) at/above this is reported as slow tempdb storage.'),
+    ('tempdb_session_warn_pct',      N'50',   'int',  'tempdb', N'[5.10] One session using at least this % of the tempdb size is reported in the daily tempdb email.'),
+    ('tempdb_report_hours_local',    N'8',    'text', 'email',  N'Local hours (comma list, 0-23) when the daily tempdb check runs (mail only if tempdb_report_mode finds something).'),
+    ('tempdb_report_weekdays',       N'1,2,3,4,5,6,7', 'text', 'email', N'ISO weekdays of the daily tempdb check (1 = Monday ... 7 = Sunday).'),
+    ('tempdb_report_recipients',     N'',     'text', 'email',  N'Recipients of the daily tempdb email. Empty = report_recipients.'),
     ('retention_tempdb_days',        N'30',   'int',  'issues', N'Days kept for raw tempdb samples (TempdbSample, TempdbFileSample, TempdbVersionStoreDb, TempdbVersionGenerator, TempdbTopConsumer).'),
     ('retention_tempdb_daily_days',  N'400',  'int',  'issues', N'Days kept for the daily tempdb aggregates (TempdbDaily) and autogrowth events.')
 ) AS v(n, v, t, c, d)
 WHERE NOT EXISTS (SELECT 1 FROM mon.Setting AS s WHERE s.setting_name = v.n);
+GO
+
+/* [5.10] new wording for the simplified daily tempdb email */
+UPDATE mon.Setting SET description = N'1 = the daily "tempdb check" email is on (see tempdb_report_mode). 0 = never.' WHERE setting_name = 'tempdb_report_enabled';
+UPDATE mon.Setting SET description = N'Local hours (comma list, 0-23) when the daily tempdb check runs (mail only if tempdb_report_mode finds something).' WHERE setting_name = 'tempdb_report_hours_local';
+UPDATE mon.Setting SET description = N'ISO weekdays of the daily tempdb check (1 = Monday ... 7 = Sunday).' WHERE setting_name = 'tempdb_report_weekdays';
+UPDATE mon.Setting SET description = N'Recipients of the daily tempdb email. Empty = report_recipients.' WHERE setting_name = 'tempdb_report_recipients';
+UPDATE mon.Setting SET description = N'Days before an RCSI cutover kept for comparison in usp_ShowTempdb (not used by the email since 5.10).' WHERE setting_name = 'rcsi_compare_days';
 GO
 
 MERGE mon.CheckCatalog AS t
@@ -404,10 +415,25 @@ BEGIN
     /* ---- 3. top version generators (objects producing row versions) ---- */
     BEGIN TRY
         CREATE TABLE #G (database_id int, rowset_id bigint, version_mb decimal(19,2), object_name nvarchar(300) NULL, index_name sysname NULL);
-        INSERT #G(database_id, rowset_id, version_mb)
-        SELECT TOP (@topgen) g.database_id, g.rowset_id, g.aggregated_record_length_in_bytes / 1048576.0
-        FROM sys.dm_tran_top_version_generators AS g
-        ORDER BY g.aggregated_record_length_in_bytes DESC;
+        BEGIN TRY
+            INSERT #G(database_id, rowset_id, version_mb)
+            SELECT TOP (@topgen) g.database_id, g.rowset_id, g.aggregated_record_length_in_bytes / 1048576.0
+            FROM sys.dm_tran_top_version_generators AS g
+            ORDER BY g.aggregated_record_length_in_bytes DESC;
+        END TRY
+        BEGIN CATCH
+            /* [5.10] The DMV sums record lengths as int: with more than 2 GB of row versions for one object it raises
+               8115 "Arithmetic overflow ... int". That is a big version store, not a broken collector: fall back to
+               the per-database size (rowset 0 = whole database) and do not flag the TEMPDB collector as failing. */
+            IF ERROR_NUMBER() <> 8115 THROW;
+            DELETE FROM #G;
+            INSERT #G(database_id, rowset_id, version_mb, object_name)
+            SELECT TOP (@topgen) u.database_id, 0, u.reserved_space_kb / 1024.0,
+                   N'(whole database - version store too large to rank objects)'
+            FROM sys.dm_tran_version_store_space_usage AS u
+            WHERE u.reserved_space_kb > 0
+            ORDER BY u.reserved_space_kb DESC;
+        END CATCH;
 
         DECLARE @gdb int, @gname sysname;
         DECLARE gen CURSOR LOCAL FAST_FORWARD FOR
