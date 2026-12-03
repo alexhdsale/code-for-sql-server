@@ -5,7 +5,8 @@
 .DESCRIPTION
     For each server in servers.json (in file order, so put STG first):
       1. gets the SQL login: AWS Secrets Manager (AWS CLI, your profile / SSO), or asks once (Get-Credential), or Windows auth
-      2. takes install\MON_Install.sql and sets that server's server_label (the installer force-applies it)
+      2. takes install\MON_Install.sql; server_label from servers.json is used ONLY for a new server - a server that
+         already runs OPS.mon keeps its label (and its mail profile / recipients)
       3. runs it batch by batch (split on GO) on one connection, exactly like SSMS: every PRINT / error goes to the
          screen and to logs\<server>_<time>.log; an error in a batch does not stop the script (SSMS behaviour),
          the installer's own self-test gate decides
@@ -101,8 +102,8 @@ function Get-Scalar($conn, [string]$sql) {
 function Set-ServerLabel([string]$text, [string]$label) {
     if (-not $label) { return $text }
     $safe = $label.Replace("'", "''")
-    $rx = [regex]"(\('server_label',\s*N')([^']*)(')"
-    if (-not $rx.IsMatch($text)) { throw "server_label line not found in the installer." }
+    $rx = [regex]"(DECLARE @NewServerLabel nvarchar\(128\) = N')([^']*)(')"
+    if (-not $rx.IsMatch($text)) { throw "@NewServerLabel line not found in the installer (needs MON_Install.sql 5.11 or later)." }
     return $rx.Replace($text, { param($m) $m.Groups[1].Value + $safe + $m.Groups[3].Value }, 1)
 }
 
@@ -144,7 +145,9 @@ foreach ($s in $servers) {
         $conn.add_InfoMessage($handler)
         $conn.Open()
         $before = Get-Scalar $conn "IF OBJECT_ID(N'OPS.mon.ReleaseHistory') IS NOT NULL SELECT TOP (1) CONCAT(version, ' ', status) FROM OPS.mon.ReleaseHistory ORDER BY release_id DESC ELSE SELECT 'not installed';"
-        Write-Line ("  connected as {0}; current: {1}; server label -> {2}" -f $(if ($cred) { $cred.UserName } else { 'Windows' }), $before, $s.server_label)
+        $curLabel = Get-Scalar $conn "IF OBJECT_ID(N'OPS.mon.Setting') IS NOT NULL SELECT setting_value FROM OPS.mon.Setting WHERE setting_name = N'server_label';"
+        $labelInfo = if ($curLabel) { "'$curLabel' (kept)" } elseif ($s.server_label) { "'$($s.server_label)' (new)" } else { 'MISSING - set server_label in servers.json' }
+        Write-Line ("  connected as {0}; current: {1}; server label: {2}" -f $(if ($cred) { $cred.UserName } else { 'Windows' }), $before, $labelInfo)
         if ($WhatIf) { $result = 'WHATIF'; $detail = "current $before"; $conn.Close(); $summary += [pscustomobject]@{ Server = $s.name; Result = $result; Detail = $detail; Log = $script:LogFile }; continue }
 
         $text = Set-ServerLabel $installText ([string]$s.server_label)
