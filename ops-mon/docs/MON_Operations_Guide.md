@@ -26,9 +26,8 @@ How to **deploy** the monitor, how its **SQL Agent jobs** work, how long **data*
 
 ### 1.2 First installation
 
-1. **Set recipients and the mail profile before the first run** — open `src/sql/01_header_tables.sql` (or the same section near the top of `MON_Install.sql`) and edit the seed values:
-   `mail_profile`, `alert_recipients`, `report_recipients`, `server_label`, `display_time_zone`.
-   (You can also change them after installation in `OPS.mon.Setting`.)
+1. **New server only: set its name** in the first line of `MON_Install.sql`: `DECLARE @NewServerLabel nvarchar(128) = N'MS-APP-PROD';`. Without it, the script stops and changes nothing. On a server that already runs OPS.mon, leave it empty: the existing label is kept.
+   Recipients and the mail profile are seeded only when missing (`mail_profile`, `alert_recipients`, `report_recipients`, `display_time_zone` in `src/sql/01_header_tables.sql`). Re-running the installer never overwrites them; change them in `OPS.mon.Setting`.
 2. Open **`install/MON_Install.sql`** in SSMS, connect as the RDS master login, **Execute (F5) the whole file**.
 3. Read the **Messages** tab. The last lines must say:
    `MON 5.6 installed: self-test passed (n warning(s)). Engine resumed ...`
