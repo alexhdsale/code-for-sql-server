@@ -2,6 +2,10 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## 5.10.1 — 2026-12-03
+- Quieter install output. The mail_profile check no longer reads `msdb.dbo.sysmail_profile`, which the RDS master user may not do (it used to print "mail_profile check skipped: The SELECT permission was denied"). When that table is not readable, it asks `msdb.dbo.sysmail_help_principalprofile_sp` quietly, and the self-test still checks that mail works.
+- `Install-OpsMon.ps1` hides the informational warning 8153 ("Null value is eliminated by an aggregate") and prints only a count. In SSMS these lines still appear; they are harmless.
+
 ## 5.10.0 — 2026-12-03
 Fewer, clearer emails.
 - **I/O latency (IOLAT) — only sustained pressure, one alert per server.** Before: any file averaging 50 ms over an hour opened its own issue, so a busy hour mailed 4–6 "Slow I/O" lines. Now:

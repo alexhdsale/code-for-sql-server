@@ -2,7 +2,7 @@
 
 Self-contained monitoring for SQL Server / Amazon RDS for SQL Server. Everything lives in **one schema (`mon`) of the OPS database**; the only objects outside it are two SQL Agent jobs (`MON - Engine`, `MON - Digest & Watchdog`). Easy to upgrade, move or remove as one unit.
 
-**Current version: 5.10.0** — see [CHANGELOG.md](CHANGELOG.md).
+**Current version: 5.10.1** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Install and run
 
