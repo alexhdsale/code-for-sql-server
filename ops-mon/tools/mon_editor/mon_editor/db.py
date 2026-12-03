@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as _dt
 import decimal
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
@@ -379,6 +380,10 @@ class MonRepository:
     def __init__(self, connector: Connector):
         self.connector = connector
         self._conn = None
+        # One ODBC connection, many UI worker threads: SQL Server (no MARS) allows one active
+        # result set per connection -> HY000 "Connection is busy with results for another command".
+        # Every statement runs under this lock, so tabs that load at the same time simply queue.
+        self._lock = threading.RLock()
 
     # -- plumbing ------------------------------------------------------------------------------
     def _connection(self):
@@ -387,6 +392,10 @@ class MonRepository:
         return self._conn
 
     def close(self) -> None:
+        with self._lock:
+            self._close()
+
+    def _close(self) -> None:
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -395,6 +404,10 @@ class MonRepository:
             self._conn = None
 
     def run(self, sql: str, params: Iterable[Any] = (), timeout: int = 120) -> list[ResultSet]:
+        with self._lock:
+            return self._run(sql, params, timeout)
+
+    def _run(self, sql: str, params: Iterable[Any], timeout: int) -> list[ResultSet]:
         for attempt in (1, 2):
             conn = self._connection()
             try:
@@ -413,7 +426,7 @@ class MonRepository:
             except Exception as exc:
                 msg = str(exc)
                 broken = any(t in msg for t in ("08S01", "08001", "Communication link failure", "TCP Provider"))
-                self.close()
+                self._close()
                 if broken and attempt == 1:
                     continue                      # reconnect once (VPN blip / RDS failover)
                 raise DbError(_clean_odbc_error(msg)) from None
@@ -479,6 +492,10 @@ class MonRepository:
         """Returns (rows_updated, issues_closed). Raises ConflictError (nothing saved) on concurrency conflict."""
         if not len(changes):
             return 0, 0
+        with self._lock:
+            return self._apply(changes)
+
+    def _apply(self, changes: ChangeSet) -> tuple[int, int]:
         conn = self._connection()
         conflicts: list[str] = []
         updated = 0
