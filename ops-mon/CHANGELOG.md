@@ -2,6 +2,18 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## 5.11.0 — 2026-12-03
+**Re-runnable on every server, gentler on busy servers.**
+- **server_label is never overwritten.** The installer reads the existing `OPS.mon.Setting.server_label` and keeps it.
+  - Only a server without one needs `DECLARE @NewServerLabel nvarchar(128) = N'<name>';` (first line of `MON_Install.sql`).
+  - If neither is set, the script stops at once with a message and changes nothing (`SET NOEXEC ON`; the session is usable again afterwards).
+- `mail_profile`, `alert_recipients` and `report_recipients` are no longer re-applied on every install; they are seeded only when missing. The same file can be run on every server.
+- `Install-OpsMon.ps1` uses `servers.json` `server_label` only for a new server, and shows the label it keeps.
+- **Lighter install:**
+  - the installer session runs with `DEADLOCK_PRIORITY LOW`, so it never wins a deadlock against application sessions;
+  - an upgrade skips the full error-log read and the forced backup-inventory rebuild (the engine does them in its next cycles);
+  - each install-time collection step prints its duration.
+
 ## 5.10.1 — 2026-12-03
 - Quieter install output. The mail_profile check no longer reads `msdb.dbo.sysmail_profile`, which the RDS master user may not do (it used to print "mail_profile check skipped: The SELECT permission was denied"). When that table is not readable, it asks `msdb.dbo.sysmail_help_principalprofile_sp` quietly, and the self-test still checks that mail works.
 - `Install-OpsMon.ps1` hides the informational warning 8153 ("Null value is eliminated by an aggregate") and prints only a count. In SSMS these lines still appear; they are harmless.

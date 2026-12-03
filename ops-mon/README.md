@@ -2,7 +2,7 @@
 
 Self-contained monitoring for SQL Server / Amazon RDS for SQL Server. Everything lives in **one schema (`mon`) of the OPS database**; the only objects outside it are two SQL Agent jobs (`MON - Engine`, `MON - Digest & Watchdog`). Easy to upgrade, move or remove as one unit.
 
-**Current version: 5.10.1** — see [CHANGELOG.md](CHANGELOG.md).
+**Current version: 5.11.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Install and run
 
@@ -21,7 +21,7 @@ Download the repository ([Code > Download ZIP](https://github.com/alexhdsale/cod
    ```
    Every server shows **PASS** (`OPS.mon.ReleaseHistory` = new version COMPLETED) or **FAIL**; full output in `tools/logs/<server>_<time>.log`.
 
-**Option B - SSMS, one server at a time:** open [`install/MON_Install.sql`](install/MON_Install.sql), change the `server_label` value near the top of the settings list (it is applied on every install), connect with the RDS master login and run the whole file (F5). It is idempotent: re-running upgrades in place and keeps settings, check matrix and history.
+**Option B - SSMS, one server at a time:** open [`install/MON_Install.sql`](install/MON_Install.sql), connect with the RDS master login and run the whole file (F5). A server that already runs OPS.mon keeps its `server_label`, mail profile and recipients. Only on a **new** server, set its name first in the line `DECLARE @NewServerLabel nvarchar(128) = N'';` at the very top. Without it, the script stops at once and changes nothing. It is idempotent: re-running upgrades in place and keeps settings, check matrix and history.
 
 Either way the installer pauses the engine, installs, runs `mon.usp_SelfTest`, and resumes the engine only if the self-test passes. Check: `EXEC OPS.mon.usp_SelfTest;` and `SELECT TOP (5) * FROM OPS.mon.ReleaseHistory ORDER BY release_id DESC;` - test mail: `EXEC OPS.mon.usp_SendDailyDigest @Force = 1;`. Recipients: `alert_recipients`, `report_recipients`, `mail_profile` in `src/sql/01_header_tables.sql` before the install, or in `mon.Setting` afterwards.
 
