@@ -129,10 +129,12 @@ foreach ($s in $servers) {
         $conn = New-Connection $s $cred
         $msgs = New-Object System.Collections.Generic.List[string]
         $errs = New-Object System.Collections.Generic.List[string]
+        $script:hidden8153 = 0
         $conn.FireInfoMessageEventOnUserErrors = $true          # errors do not abort the batch loop (SSMS behaviour)
         $handler = [System.Data.SqlClient.SqlInfoMessageEventHandler]{
             param($sender, $e)
             foreach ($er in $e.Errors) {
+                if ($er.Number -eq 8153) { $script:hidden8153++; continue }   # "Null value is eliminated by an aggregate" - informational
                 if ($er.Class -gt 10) {
                     $line = "Msg {0}, Level {1}, State {2}, Line {3}: {4}" -f $er.Number, $er.Class, $er.State, $er.LineNumber, $er.Message
                     $errs.Add($line); Write-Line "  $line" 'Red'
@@ -155,6 +157,7 @@ foreach ($s in $servers) {
             try { [void]$cmd.ExecuteNonQuery() }
             catch { $errs.Add("batch ${n}: $($_.Exception.Message)"); Write-Line "  batch ${n}: $($_.Exception.Message)" 'Red' }
         }
+        if ($script:hidden8153) { Write-Line ("  ({0} informational 'Null value is eliminated by an aggregate' warning(s) hidden)" -f $script:hidden8153) 'DarkGray' }
         $status = Get-Scalar $conn "SELECT TOP (1) CONCAT(version, '|', status) FROM OPS.mon.ReleaseHistory ORDER BY release_id DESC;"
         $engine = Get-Scalar $conn "SELECT setting_value FROM OPS.mon.Setting WHERE setting_name = 'engine_enabled';"
         $conn.Close()
