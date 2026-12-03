@@ -2,6 +2,10 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## MON Editor 1.1.1 — 2026-12-03 (no SQL change)
+- **Fix:** "Connection is busy with results for another command" (HY000) on Connect. The tabs load in parallel worker threads over one ODBC connection, and SQL Server without MARS allows only one active result set. `MonRepository` now runs every statement under a lock, so parallel loads queue. Regression test `tests/test_concurrency.py` (25 tests).
+- Ready-made **MON-Editor.exe** built by GitHub Actions on every MON Editor change (tests first): https://github.com/alexhdsale/code-for-sql-server/releases/latest. Launchers find Python properly and offer a per-user install; `build_exe.bat` reports failures.
+
 ## 5.9.0 — 2026-11-30
 - **Simplified defaults.** Two global switches in `mon.Setting`, both **0 = OFF**, applied on upgrade as well:
   - `diff_backup_enabled` — DIFF backup check for every database. While 0 the per-database `diff_backup` checkboxes are kept but ignored (`vw_BackupHealth`, `vw_DatabaseCheckFlat`, retention grid, `usp_ShowChecks` shows "off (global)"); open DIFF issues close silently at the next cycle.
