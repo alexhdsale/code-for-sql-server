@@ -2,6 +2,17 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## 5.10.0 — 2026-12-03
+Fewer, clearer emails.
+- **I/O latency (IOLAT) — only sustained pressure, one alert per server.** Before: any file averaging 50 ms over an hour opened its own issue, so a busy hour mailed 4–6 "Slow I/O" lines. Now:
+  - an issue opens only when a file's read or write latency stays at **200 ms or more for 5 minutes** (`io_latency_warn_ms` = 200, `io_pressure_minutes` = 5; at least `io_pressure_min_ios` = 100 I/Os per interval);
+  - it is **one** issue, `IOLAT:SERVER`, listing the slowest files and what to check (CloudWatch latency / queue depth, IOPS / throughput limit, heavy jobs at that time);
+  - it stays open `io_pressure_hold_minutes` = 15 after the pressure ends, so burst–pause–burst is one alert, not several;
+  - file I/O counters are taken every collect cycle (`mon.FileStatsRecent`, kept 3 hours);
+  - upgrade: a never-changed 50 ms becomes 200 ms, and old per-file IOLAT issues close silently.
+- **Daily tempdb email → "tempdb check", sent only when needed** (`tempdb_report_mode` = `issues`; `always` = every day). Each finding says what happened, why it matters and what to do. It covers tempdb nearly full, row versions taking a large share of tempdb, a long transaction holding row versions, file growths, one session using ≥ 50 % of tempdb, slow tempdb disk (≥ 20 ms avg) and the tempdb log filling. Details appear only for the findings that need them. The 15-line baseline table, the **before/after RCSI** section and the hourly profile are gone (`usp_ShowTempdb` still has the details).
+- **Fix:** "Monitoring collector failing: TEMPDB — Arithmetic overflow … int". `sys.dm_tran_top_version_generators` overflows when one object has more than 2 GB of row versions. The collector now falls back to per-database version store sizes instead of failing.
+
 ## MON Editor 1.1.1 — 2026-12-03 (no SQL change)
 - **Fix:** "Connection is busy with results for another command" (HY000) on Connect. The tabs load in parallel worker threads over one ODBC connection, and SQL Server without MARS allows only one active result set. `MonRepository` now runs every statement under a lock, so parallel loads queue. Regression test `tests/test_concurrency.py` (25 tests).
 - Ready-made **MON-Editor.exe** built by GitHub Actions on every MON Editor change (tests first): https://github.com/alexhdsale/code-for-sql-server/releases/latest. Launchers find Python properly and offer a per-user install; `build_exe.bat` reports failures.
