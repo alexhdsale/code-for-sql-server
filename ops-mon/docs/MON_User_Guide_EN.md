@@ -113,7 +113,11 @@ Returns four result sets:
 3. **Catalog** — every check, its column, its issue-key pattern.
 4. **Audit** — last 50 changes.
 
-### 3.2 Option 1 (recommended): MON Check Editor (PowerShell GUI)
+### 3.2 Option 1 (recommended, 5.9): MON Editor (Python desktop app)
+
+`tools/mon_editor` — run `run_mon_editor.bat`, or build `MON-Editor.exe` with `build_exe.bat`. Pages: Overview (KPIs, global DIFF / Ola switches, collector health), Issues (acknowledge / mute / resolve), Databases (check matrix, click a pill to switch), Server checks, Settings, Backups, Emails, Change log. Login: **AWS Secrets Manager** (your AWS profile / SSO; the password is never saved), a typed SQL login, or Windows. Details and IAM policy: `tools/mon_editor/README.md`.
+
+### 3.2b Option 1b: MON Check Editor (PowerShell GUI, older)
 
 Windows only, nothing to install (uses the built-in .NET SqlClient).
 
@@ -290,6 +294,8 @@ The last clean CHECKDB is taken from the newest of three sources:
 
 ## 6. Ola Hallengren CommandLog
 
+> **5.9: off by default** (`ola_enabled = 0`): nothing below is collected or alerted, and Ola jobs are not part of the maintenance-job SLA check. Turn on with `UPDATE OPS.mon.Setting SET setting_value = N'1' WHERE setting_name = 'ola_enabled';` (or the Overview switch in MON Editor).
+
 - `dbo.CommandLog` is discovered automatically (every online database + master, hourly) or set explicitly:
   ```sql
   UPDATE OPS.mon.Setting SET setting_value = N'ops' WHERE setting_name = 'ola_commandlog_database';
@@ -459,6 +465,7 @@ Uninstall rev 5.x:
 |---|---|
 | 5.0 | New `mon` schema; issue lifecycle; change-only alerts and digest; Monday heartbeat; 30-s blocking sampler with 10-minute alert; long queries, open transactions, job duration anomalies, config drift, performance snapshot |
 | 5.1 | Check matrix (`DatabaseCheck` / `ServerCheck`) with audit; backup retention & inventory grid; `usp_SetCheck` / `usp_ShowChecks` / `usp_ShowBackupRetention`; SSMS custom report |
+| 5.9 | Simplified defaults: global switches `diff_backup_enabled` and `ola_enabled` (both off, also on upgrade); MON Editor — Python desktop app with AWS Secrets Manager login |
 | 5.2 | Backup files made vs on storage, storage-retention policy; CHECKDB from three sources; Ola CommandLog collector with correct outcome interpretation (corruption found ≠ Ola failure); job failures stay open while the last run failed; PowerShell Check Editor |
 | 5.6 | Issue alerts (change-only) + scheduled short summary + scheduled full report; issue workflow `usp_AckIssue` / `usp_ResolveIssue`; per-area data retention and `usp_ShowDataRetention`. Details: `MON_Operations_Guide.md` |
 | 5.5 | Performance: `vw_BackupRetention` single-pass rewrite (retention report ~36 s → seconds), no per-row UDF on msdb history, bounded msdb scans, new covering/purge indexes (`01c_performance_indexes.sql`) |

@@ -77,6 +77,12 @@ Object Explorer → **OPS → Tables → mon.DatabaseCheck** → правый к
 - Так же редактируются **mon.ServerCheck** (колонка `is_enabled`) и **mon.DatabasePolicy** (SLA в минутах).
 - Если строка не сохраняется («row was not committed»), значит, введено неверное значение. Нажмите Esc, чтобы откатить строку.
 
+### 3.2-new Вариант 0 (рекомендуется, 5.9): MON Editor (Python)
+
+`tools/mon_editor` — запуск `run_mon_editor.bat` или один файл `MON-Editor.exe` (`build_exe.bat`). Страницы: Overview (показатели, глобальные переключатели DIFF / Ola, состояние сборщиков), Issues (acknowledge / mute / resolve), Databases (матрица проверок, клик по ON/OFF), Server checks, Settings, Backups, Emails, Change log. Логин берётся из **AWS Secrets Manager** вашим AWS-профилем / SSO (пароль нигде не сохраняется), либо SQL-логин / Windows. Подробности и IAM-политика: `tools/mon_editor/README.md`.
+
+**5.9 — упрощённые настройки по умолчанию:** `diff_backup_enabled = 0` (алерты DIFF backup выключены для всех баз, галочки по базам сохраняются, но не действуют) и `ola_enabled = 0` (сбор Ola CommandLog, проверка OLA_LOG и задания Ola в JOB_SLA выключены). Действует и при обновлении. Включить: `UPDATE OPS.mon.Setting SET setting_value = N'1' WHERE setting_name IN ('diff_backup_enabled', 'ola_enabled');`
+
 ### 3.2a Вариант 1: MON Check Editor (PowerShell, настоящие чекбоксы + APPLY)
 Файл `MON-CheckEditor.ps1` работает только на Windows и ничего не устанавливает: использует встроенный .NET SqlClient.
 ```powershell
