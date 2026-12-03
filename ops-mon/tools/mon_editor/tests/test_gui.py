@@ -1,0 +1,177 @@
+"""GUI smoke test (offscreen Qt) with the in-memory FakeRepo. Optionally writes screenshots:
+    MON_SHOTS=/path python -m pytest tests/test_gui.py
+"""
+import os
+import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import QThreadPool
+from PySide6.QtWidgets import QApplication
+
+from mon_editor.config import AppConfig, ServerProfile
+from mon_editor.ui import app as appmod
+from mon_editor.ui.models import ROLE_DISABLED
+from tests.fake_repo import FakeRepo
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    a = QApplication.instance() or QApplication([])
+    a.setStyle("Fusion")
+    return a
+
+
+def pump(qapp, secs=0.4):
+    end = time.time() + secs
+    while time.time() < end:
+        QThreadPool.globalInstance().waitForDone(50)
+        qapp.processEvents()
+
+
+def make_window(qapp, theme="light", repo=None):
+    cfg = AppConfig(theme=theme, profiles=[ServerProfile(name="MS-APP-PROD", host="ms-app-prod.abc.us-east-1.rds.amazonaws.com",
+                                                         secret_id="prod/sql/opsmon")], last_profile="MS-APP-PROD")
+    w = appmod.MainWindow(cfg)
+    w.save_config = lambda: None
+    repo = repo or FakeRepo()
+    w.resize(1500, 900)
+    w.show()
+    w._connected(cfg.profiles[0], repo, repo.summary())
+    pump(qapp)
+    return w
+
+
+def shot(w, qapp, name):
+    out = os.environ.get("MON_SHOTS")
+    if out:
+        pump(qapp, 0.3)
+        w.grab().save(os.path.join(out, name))
+
+
+def goto(w, qapp, tab):
+    w.tabs.setCurrentIndex(appmod.TABS.index(tab))
+    pump(qapp)
+
+
+def test_tabs_match_powershell_editor(qapp):
+    w = make_window(qapp)
+    titles = [w.tabs.tabText(i).split(" (")[0] for i in range(w.tabs.count())]
+    assert titles[:7] == ["Databases", "Server checks", "Settings", "Backup retention", "Ola CommandLog", "Emails", "Change log"]
+    assert w.tabs.currentIndex() == 0 and w.m_db.rowCount() == 9
+    assert w.b_apply.text() == "APPLY" and not w.b_apply.isEnabled()
+    assert w.c_server.currentText() == "MS-APP-PROD" and w.e_login.text() == "prod/sql/opsmon"
+    assert "ON" in w.legend.text() and "n/a" in w.legend.text()
+    w.close()
+
+
+def test_matrix_states_bulk_and_global_switch(qapp):
+    w = make_window(qapp)
+    m = w.m_db
+    diff = m.column("diff_backup")
+    assert w.db_banner.isVisible()
+    assert m.data(m.index(0, diff), ROLE_DISABLED)                  # DIFF off globally -> n/a
+    assert not m.setData(m.index(0, diff), False)
+    r_bkp = next(i for i in range(m.rowCount()) if m.key(i) == "Offerings_bkp")   # monitored = 0 -> n/a
+    assert m.data(m.index(r_bkp, m.column("full_backup")), ROLE_DISABLED)
+    r_ops = next(i for i in range(m.rowCount()) if m.key(i) == "OPS")             # SIMPLE -> log n/a
+    assert "recovery model" in m.data(m.index(r_ops, m.column("log_backup")), ROLE_DISABLED)
+    assert not m.data(m.index(r_ops, m.column("full_backup")), ROLE_DISABLED)
+    shot(w, qapp, "editor_databases.png")
+
+    # Uncheck selected: select full_backup of first three rows
+    full = m.column("full_backup")
+    sel = w.t_db.selectionModel()
+    for r in range(3):
+        sel.select(w.px_db.mapFromSource(m.index(r, full)), sel.SelectionFlag.Select)
+    w._bulk(False)
+    assert len(w.changes) == 3 and w.b_apply.text() == "APPLY (3)"
+    shot(w, qapp, "editor_databases_pending.png")
+
+    # global DIFF switch -> DIFF badges become real
+    goto(w, qapp, "Overview")
+    w.sw_diff.setChecked(True)
+    pump(qapp)
+    assert "diff_backup" not in m.disabled_cols and m.setData(m.index(0, diff), False)
+    shot(w, qapp, "editor_overview.png")
+    w.discard_changes()
+    assert len(w.changes) == 0 and not w.sw_diff.isChecked()
+    w.close()
+
+
+def test_other_tabs_load(qapp):
+    w = make_window(qapp)
+    goto(w, qapp, "Server checks")
+    r = next(i for i in range(w.m_srv.rowCount()) if w.m_srv.key(i) == "OLA_LOG")
+    assert w.m_srv.data(w.m_srv.index(r, w.m_srv.column("is_enabled")), ROLE_DISABLED)
+    shot(w, qapp, "editor_server_checks.png")
+    goto(w, qapp, "Settings")
+    i_val = w.m_set.column("setting_value")
+    r = next(i for i in range(w.m_set.rowCount()) if w.m_set.key(i) == "cpu_warn_pct")
+    assert not w.m_set.setData(w.m_set.index(r, i_val), "lots")
+    assert w.m_set.setData(w.m_set.index(r, i_val), "90")
+    shot(w, qapp, "editor_settings.png")
+    goto(w, qapp, "Backup retention")
+    assert w.g_ret.model.rowCount() == 4 and w.g_retsum.model.rowCount() == 3
+    shot(w, qapp, "editor_retention.png")
+    goto(w, qapp, "Ola CommandLog")
+    assert "OFF" in w.ola_note.text()
+    goto(w, qapp, "Emails")
+    assert w.g_mailday.model.rowCount() == 2
+    goto(w, qapp, "Change log")
+    assert w.g_log.model.rowCount() == 2
+    goto(w, qapp, "Issues")
+    assert w.m_issues.rowCount() == 4
+    w.t_issues.selectRow(0)
+    pump(qapp)
+    assert "SSO_CALCULATED_HURDLES" in w.issue_detail.toPlainText()
+    shot(w, qapp, "editor_issues.png")
+    w.changes.clear()
+    w.close()
+
+
+def test_dark_theme_renders(qapp):
+    w = make_window(qapp, theme="dark")
+    shot(w, qapp, "editor_databases_dark.png")
+    w.close()
+
+
+def test_connect_dialog_renders(qapp):
+    from mon_editor.aws_secrets import SecretProvider
+    from mon_editor.ui.connect_dialog import ConnectDialog
+    cfg = AppConfig(profiles=[ServerProfile(name="MS-APP-PROD", host="ms-app-prod.abc.us-east-1.rds.amazonaws.com",
+                                            secret_id="prod/sql/opsmon", aws_profile="mio-dba")], last_profile="MS-APP-PROD")
+    d = ConnectDialog(cfg, SecretProvider())
+    d.show()
+    pump(qapp, 0.3)
+    assert d.e_secret.text() == "prod/sql/opsmon" and d.w_secret.isVisible()
+    d.close()
+
+
+def test_connect_flow_reads_secret_then_reports_missing_driver(qapp, monkeypatch):
+    """Dialog end to end: secret from (mocked) Secrets Manager -> ODBC connect -> readable driver error."""
+    import json
+    import boto3
+    from moto import mock_aws
+    from mon_editor.aws_secrets import SecretProvider
+    from mon_editor.ui.connect_dialog import ConnectDialog
+    for k, v in {"AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_DEFAULT_REGION": "us-east-1"}.items():
+        monkeypatch.setenv(k, v)
+    with mock_aws():
+        boto3.client("secretsmanager", region_name="us-east-1").create_secret(
+            Name="prod/sql/opsmon",
+            SecretString=json.dumps({"username": "opsmon_editor", "password": "pw", "host": "ms-app-prod.abc.rds.amazonaws.com", "port": 1433}))
+        cfg = AppConfig(profiles=[ServerProfile(name="PROD", host="", secret_id="prod/sql/opsmon", aws_region="us-east-1")],
+                        last_profile="PROD")
+        d = ConnectDialog(cfg, SecretProvider())
+        d.show()
+        pump(qapp, 0.2)
+        d._test_secret()
+        pump(qapp, 1.5)
+        assert "OK - login 'opsmon_editor'" in d.status.text() and "ms-app-prod.abc" in d.status.text()
+        monkeypatch.setattr("mon_editor.db.installed_odbc_drivers", lambda: [])
+        d._connect()
+        pump(qapp, 1.5)
+        assert "ODBC driver" in d.status.text() and d.result_repo is None
+        d.close()
