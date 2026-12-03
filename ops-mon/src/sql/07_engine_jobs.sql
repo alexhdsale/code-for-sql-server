@@ -370,17 +370,27 @@ UPDATE mon.AgentFailure SET message = mon.fn_CleanAgentMessage(message) WHERE me
 UPDATE mon.AgentJobRun  SET message = mon.fn_CleanAgentMessage(message) WHERE message LIKE N'%Message 8153%';
 
 EXEC mon.usp_SyncPolicies;
+DECLARE @tc datetime2(3) = SYSUTCDATETIME();
 EXEC mon.usp_CollectDatabaseState;
 EXEC mon.usp_CollectBackups;
 EXEC mon.usp_CollectAgent;
 IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1 EXEC mon.usp_CollectOlaCommandLog;   /* [5.9] opt-in */
 ELSE DELETE mon.ComponentStatus WHERE component_name IN ('OLA_COMMANDLOG', 'OLA_DISCOVERY');
-EXEC mon.usp_CollectEvents @ReadErrorLog = 1;
+PRINT CONCAT(N'initial collection: databases / backups / agent ', DATEDIFF(MILLISECOND, @tc, SYSUTCDATETIME()) / 1000.0, N' s');
+DECLARE @upgrade bit = CASE WHEN EXISTS (SELECT 1 FROM mon.ReleaseHistory WHERE status = 'COMPLETED') THEN 1 ELSE 0 END;
+DECLARE @t0 datetime2(3) = SYSUTCDATETIME();
+/* [5.11] upgrade: skip the full error-log read (the engine reads it within errorlog_interval_minutes) */
+EXEC mon.usp_CollectEvents @ReadErrorLog = @upgrade ^ 1;
+PRINT CONCAT(N'initial collection: events ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_CollectPerf;
 EXEC mon.usp_CollectTempdb;
 EXEC mon.usp_CaptureBlocking;
-EXEC mon.usp_SnapshotBackupInventory @Force = 1;
+PRINT CONCAT(N'initial collection: perf / tempdb / blocking ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
+/* [5.11] upgrade: the daily backup inventory already exists - no forced rebuild over msdb history */
+EXEC mon.usp_SnapshotBackupInventory @Force = @upgrade ^ 1;
+PRINT CONCAT(N'initial collection: backup inventory ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_EvaluateIssues @Scope = 'ALL';
+PRINT CONCAT(N'initial collection: evaluate issues ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s');
 EXEC mon.usp_SetComponentStatus 'ENGINE_CYCLE', 1, NULL;
 
 /*

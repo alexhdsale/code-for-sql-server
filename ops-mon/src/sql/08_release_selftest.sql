@@ -352,3 +352,6 @@ SELECT TOP (10) release_id, version, status, started_utc, finished_utc, prev_ver
        selftest_errors, selftest_warnings, notes
 FROM mon.ReleaseHistory ORDER BY release_id DESC;
 GO
+
+SET NOEXEC OFF;   /* [5.11] the session is usable again even when a pre-flight check stopped the script */
+GO
