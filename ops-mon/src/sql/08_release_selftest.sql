@@ -331,7 +331,15 @@ FROM mon.ReleaseHistory WHERE release_id = @rid;
 PRINT N'Self-test (every ERROR / WARN row is also listed in the result set above):';
 EXEC mon.usp_SelfTest @Deep = 1, @Since = @since, @Quiet = 1, @Print = 1, @Errors = @e OUTPUT, @Warnings = @w OUTPUT;
 
-IF @e = 0
+/* [5.11.1] a batch that failed to compile never ran: do not report such an install as passed */
+IF ISNULL(TRY_CONVERT(int, SESSION_CONTEXT(N'mon_initial_ok')), 0) <> 1
+BEGIN
+    UPDATE mon.ReleaseHistory SET status = 'FAILED', finished_utc = SYSUTCDATETIME(), selftest_errors = @e, selftest_warnings = @w,
+           notes = N'Initial-collection batch did not complete (see the Msg lines in the installer output). Engine left paused; fix and re-run the installer.'
+    WHERE release_id = @rid;
+    RAISERROR(N'MON %s install FAILED: the initial-collection batch did not complete (look for red Msg lines above). The engine stays PAUSED (engine_enabled = 0); fix the error and re-run the installer.', 16, 1, @version);
+END
+ELSE IF @e = 0
 BEGIN
     UPDATE mon.Setting SET setting_value = ISNULL(@prev_engine, N'1') WHERE setting_name = 'engine_enabled';
     UPDATE mon.ReleaseHistory SET status = 'COMPLETED', finished_utc = SYSUTCDATETIME(), selftest_errors = @e, selftest_warnings = @w

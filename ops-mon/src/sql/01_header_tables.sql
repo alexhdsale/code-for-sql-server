@@ -37,7 +37,7 @@ GO
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.11.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.11.1 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -243,7 +243,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.11.0';
+DECLARE @version varchar(20) = '5.11.1';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -271,6 +271,7 @@ VALUES (@version, 'INSTALLING', SYSUTCDATETIME(), DATEADD(SECOND, -1, SYSDATETIM
 /* [5.6.3] remember THIS install's row for the release gate at the end of the script */
 DECLARE @rid int = SCOPE_IDENTITY();
 EXEC sys.sp_set_session_context @key = N'mon_release_id', @value = @rid;
+EXEC sys.sp_set_session_context @key = N'mon_initial_ok', @value = 0;   /* [5.11.1] set to 1 by the initial-collection batch */
 
 PRINT CONCAT(N'MON install ', @version, N' started (previous: ', ISNULL(@prev, N'none'), N'). Engine paused until the self-test passes.');
 GO

@@ -378,16 +378,17 @@ IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1 EXEC mon.usp_CollectOlaComman
 ELSE DELETE mon.ComponentStatus WHERE component_name IN ('OLA_COMMANDLOG', 'OLA_DISCOVERY');
 PRINT CONCAT(N'initial collection: databases / backups / agent ', DATEDIFF(MILLISECOND, @tc, SYSUTCDATETIME()) / 1000.0, N' s');
 DECLARE @upgrade bit = CASE WHEN EXISTS (SELECT 1 FROM mon.ReleaseHistory WHERE status = 'COMPLETED') THEN 1 ELSE 0 END;
+DECLARE @fresh bit = @upgrade ^ 1;   /* [5.11.1] EXEC takes a variable, not an expression (Msg 102) */
 DECLARE @t0 datetime2(3) = SYSUTCDATETIME();
 /* [5.11] upgrade: skip the full error-log read (the engine reads it within errorlog_interval_minutes) */
-EXEC mon.usp_CollectEvents @ReadErrorLog = @upgrade ^ 1;
+EXEC mon.usp_CollectEvents @ReadErrorLog = @fresh;
 PRINT CONCAT(N'initial collection: events ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_CollectPerf;
 EXEC mon.usp_CollectTempdb;
 EXEC mon.usp_CaptureBlocking;
 PRINT CONCAT(N'initial collection: perf / tempdb / blocking ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 /* [5.11] upgrade: the daily backup inventory already exists - no forced rebuild over msdb history */
-EXEC mon.usp_SnapshotBackupInventory @Force = @upgrade ^ 1;
+EXEC mon.usp_SnapshotBackupInventory @Force = @fresh;
 PRINT CONCAT(N'initial collection: backup inventory ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_EvaluateIssues @Scope = 'ALL';
 PRINT CONCAT(N'initial collection: evaluate issues ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s');
@@ -401,6 +402,9 @@ EXEC mon.usp_SetComponentStatus 'ENGINE_CYCLE', 1, NULL;
 UPDATE mon.IssueChange SET alert_status = 'SKIPPED', alert_utc = SYSUTCDATETIME()
 WHERE alert_status IS NULL
   AND NOT EXISTS (SELECT 1 FROM mon.Notification WHERE notification_type = 'ALERT');
+/* [5.11.1] last statement of this batch: the release gate fails the install when it is missing
+   (a compile error skips the whole batch, and SSMS simply carries on with the next one) */
+EXEC sys.sp_set_session_context @key = N'mon_initial_ok', @value = 1;
 GO
 
 /* ---- Validation result sets: review before forcing a test mail ---- */
