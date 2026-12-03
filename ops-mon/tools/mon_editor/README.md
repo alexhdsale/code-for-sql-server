@@ -11,8 +11,9 @@ Changes are staged and written only by APPLY: one transaction, optimistic concur
 
 ## Run
 
-- **Option A – no Python on the PC:** run `build_exe.bat` once on any Windows PC that has Python 3.10+. It produces `dist\MON-Editor.exe`, which you can copy anywhere.
-- **Option B – run from source:** double-click `run_mon_editor.bat`. The first run creates a `.venv` folder and installs `requirements.txt`.
+- **Option A – no Python (recommended):** download **MON-Editor.exe** from https://github.com/alexhdsale/code-for-sql-server/releases/latest and run it. GitHub Actions builds it on Windows after every change to `tools/mon_editor` and runs the 24 tests first (`.github/workflows/mon-editor-exe.yml`). The exe is unsigned: if SmartScreen warns, choose *More info → Run anyway*.
+- **Option B – run from source:** double-click `run_mon_editor.bat`. The first run creates a `.venv` folder and installs `requirements.txt`. If Python 3.10+ is missing, it offers to install Python 3.12 for your user with winget (no admin).
+- **Option C – build the exe yourself:** `build_exe.bat` (same Python check) produces `dist\MON-Editor.exe`; it prints "BUILD FAILED" and stops if any step fails.
 
 Either way, the PC needs **Microsoft ODBC Driver 18 (or 17) for SQL Server**. SSMS 19+ already installs driver 18. The app uses the newest driver it finds, or the one chosen in the profile.
 
