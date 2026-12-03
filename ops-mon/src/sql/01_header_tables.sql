@@ -4,7 +4,7 @@
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.10.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.10.1 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -58,6 +58,9 @@
                     in plain words (what happened / why it matters / what to do); the before/after RCSI section
                     and the baseline tables are gone. Fix: TEMPDB collector "Arithmetic overflow ... int" in
                     sys.dm_tran_top_version_generators on a large version store (falls back to per-database sizes).
+             5.10.1: quieter install output - the mail_profile check no longer reads msdb.dbo.sysmail_profile
+                    (denied to the RDS master user) only when allowed, otherwise asks
+                    msdb.dbo.sysmail_help_principalprofile_sp quietly. Install-OpsMon.ps1 hides the 8153 warnings.
 ================================================================================
 
 WHAT IS NEW COMPARED WITH OPS.monitor REV 4
@@ -201,7 +204,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.10.0';
+DECLARE @version varchar(20) = '5.10.1';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -394,11 +397,24 @@ GO
 
 /* [5.8] Deploying the same script on another instance: the forced mail_profile ('Notifications') may not
    exist there. If exactly one Database Mail profile is defined on this instance, use it (and say so). */
+/* [5.10.1] On RDS the master user may not SELECT msdb.dbo.sysmail_profile (Msg 229). Ask Database Mail which
+   profiles THIS login may use (sysmail_help_principalprofile_sp, allowed for DatabaseMailUserRole) - no error output. */
 BEGIN TRY
     DECLARE @mp sysname = (SELECT setting_value FROM mon.Setting WHERE setting_name = 'mail_profile'),
-            @only sysname = NULL, @nprof int = 0;
-    SELECT @nprof = COUNT(*), @only = MAX(name) FROM msdb.dbo.sysmail_profile;
-    IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysmail_profile WHERE name = @mp)
+            @only sysname = NULL, @nprof int = 0, @from_help bit = 0;
+    CREATE TABLE #MailProf (principal_id int NULL, principal_name sysname NULL, profile_id int NULL, profile_name sysname NULL, is_default bit NULL);
+    BEGIN TRY
+        INSERT #MailProf(profile_name) SELECT name FROM msdb.dbo.sysmail_profile;
+    END TRY
+    BEGIN CATCH
+        SET @from_help = 1;
+        INSERT #MailProf(principal_id, principal_name, profile_id, profile_name, is_default)
+        EXEC msdb.dbo.sysmail_help_principalprofile_sp;
+    END CATCH;
+    SELECT @nprof = COUNT(DISTINCT profile_name), @only = MAX(profile_name) FROM #MailProf WHERE profile_name IS NOT NULL;
+    /* only the full list (msdb.dbo.sysmail_profile) can prove a profile is missing; the per-login list from
+       sysmail_help_principalprofile_sp cannot (public profiles, sysadmin) - then stay quiet, the self-test checks mail */
+    IF @from_help = 0 AND NOT EXISTS (SELECT 1 FROM #MailProf WHERE profile_name = @mp)
     BEGIN
         IF @nprof = 1
         BEGIN
@@ -412,7 +428,7 @@ BEGIN TRY
     END;
 END TRY
 BEGIN CATCH
-    PRINT CONCAT(N'mail_profile check skipped: ', ERROR_MESSAGE());
+    PRINT CONCAT(N'mail_profile check skipped (not allowed to list Database Mail profiles here; sending is checked by the self-test): ', ERROR_MESSAGE());
 END CATCH;
 GO
 
