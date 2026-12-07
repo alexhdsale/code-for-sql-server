@@ -191,14 +191,16 @@ BEGIN
     DECLARE @color varchar(7) = CASE @level WHEN 'CRIT' THEN '#DC2626' WHEN 'WARN' THEN '#D97706' ELSE '#15803D' END;
 
     /* 1. what needs attention */
-    DECLARE @f_rows nvarchar(max) = N'';
-    SELECT @f_rows = @f_rows + CONCAT(N'<tr>',
-        mon.fn_Td(mon.fn_Pill(CASE f.lvl WHEN 'CRIT' THEN N'CRITICAL' ELSE N'WARNING' END, f.lvl), f.lvl),
-        mon.fn_Td(CONCAT(N'<b>', mon.fn_HtmlEncode(f.what), N'</b>'), NULL),
-        mon.fn_Td(mon.fn_HtmlEncode(f.why), NULL),
-        mon.fn_Td(mon.fn_HtmlEncode(f.todo), NULL),
-        N'</tr>')
-    FROM #F AS f ORDER BY CASE f.lvl WHEN 'CRIT' THEN 0 ELSE 1 END, f.sort;
+    /* [5.11.1] FOR XML PATH, not "SELECT @v = @v + ... ORDER BY <expression>": that form may keep only ONE row */
+    DECLARE @f_rows nvarchar(max) = ISNULL((
+        SELECT CONCAT(N'<tr>',
+            mon.fn_Td(mon.fn_Pill(CASE f.lvl WHEN 'CRIT' THEN N'CRITICAL' ELSE N'WARNING' END, f.lvl), f.lvl),
+            mon.fn_Td(CONCAT(N'<b>', mon.fn_HtmlEncode(f.what), N'</b>'), NULL),
+            mon.fn_Td(mon.fn_HtmlEncode(f.why), NULL),
+            mon.fn_Td(mon.fn_HtmlEncode(f.todo), NULL),
+            N'</tr>')
+        FROM #F AS f ORDER BY CASE f.lvl WHEN 'CRIT' THEN 0 ELSE 1 END, f.sort
+        FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), N'');
     IF @f_rows = N'' SET @f_rows = mon.fn_EmptyRow(4, N'Nothing needs attention - tempdb was healthy all day.');
 
     /* 2. the day at a glance: peak value vs limit */
@@ -303,9 +305,10 @@ BEGIN
                            N'File|Size|Growth setting|Growths', @file_rows));
     END;
 
-    DECLARE @short nvarchar(400) = N'';
-    SELECT @short = @short + CONCAT(CASE WHEN @short <> N'' THEN N'; ' ELSE N'' END, f.short)
-    FROM #F AS f ORDER BY CASE f.lvl WHEN 'CRIT' THEN 0 ELSE 1 END, f.sort;
+    DECLARE @short nvarchar(400) = ISNULL(STUFF((
+        SELECT N'; ' + f.short
+        FROM #F AS f ORDER BY CASE f.lvl WHEN 'CRIT' THEN 0 ELSE 1 END, f.sort
+        FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N''), N'');
     DECLARE @subject nvarchar(255) = LEFT(CONCAT(N'[', @server, N'] tempdb ', CONVERT(nvarchar(10), @Date, 120), N': ',
         CASE WHEN @n = 0 THEN N'OK' ELSE @short END), 255);
 

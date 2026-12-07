@@ -482,7 +482,8 @@ BEGIN
         LEFT JOIN (SELECT session_id,
                           SUM(user_objects_alloc_page_count - user_objects_dealloc_page_count) AS uo,
                           SUM(internal_objects_alloc_page_count - internal_objects_dealloc_page_count) AS io
-                   FROM sys.dm_db_task_space_usage GROUP BY session_id) AS t ON t.session_id = su.session_id;
+                   FROM sys.dm_db_task_space_usage GROUP BY session_id) AS t ON t.session_id = su.session_id
+        WHERE su.session_id <> @@SPID;   /* [5.11.1] not the engine itself: its ~1 h session piles up deferred-drop pages */
 
         SELECT @sess = COUNT(*) FROM #S WHERE user_mb + int_mb >= 1;
         SELECT TOP (1) @top_mb = user_mb + int_mb, @top_sid = session_id FROM #S ORDER BY user_mb + int_mb DESC;

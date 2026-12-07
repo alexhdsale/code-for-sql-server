@@ -99,6 +99,8 @@ GO
                     alert_recipients / report_recipients. Lighter on busy servers: the session runs with
                     DEADLOCK_PRIORITY LOW, an upgrade skips the full error-log read and the forced backup-inventory
                     rebuild (the engine does them in its next cycles), each install step prints its duration.
+             5.11.1: tempdb check mail listed only ONE finding when there were several (variable concatenation with
+                    ORDER BY an expression); the engine's own session no longer shows as a top tempdb consumer.
 ================================================================================
 
 WHAT IS NEW COMPARED WITH OPS.monitor REV 4
@@ -271,7 +273,6 @@ VALUES (@version, 'INSTALLING', SYSUTCDATETIME(), DATEADD(SECOND, -1, SYSDATETIM
 /* [5.6.3] remember THIS install's row for the release gate at the end of the script */
 DECLARE @rid int = SCOPE_IDENTITY();
 EXEC sys.sp_set_session_context @key = N'mon_release_id', @value = @rid;
-EXEC sys.sp_set_session_context @key = N'mon_initial_ok', @value = 0;   /* [5.11.1] set to 1 by the initial-collection batch */
 
 PRINT CONCAT(N'MON install ', @version, N' started (previous: ', ISNULL(@prev, N'none'), N'). Engine paused until the self-test passes.');
 GO
