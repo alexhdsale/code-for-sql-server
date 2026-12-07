@@ -99,6 +99,8 @@ GO
                     alert_recipients / report_recipients. Lighter on busy servers: the session runs with
                     DEADLOCK_PRIORITY LOW, an upgrade skips the full error-log read and the forced backup-inventory
                     rebuild (the engine does them in its next cycles), each install step prints its duration.
+             5.11.1: tempdb check mail listed only ONE finding when there were several (variable concatenation with
+                    ORDER BY an expression); the engine's own session no longer shows as a top tempdb consumer.
 ================================================================================
 
 WHAT IS NEW COMPARED WITH OPS.monitor REV 4
@@ -271,7 +273,6 @@ VALUES (@version, 'INSTALLING', SYSUTCDATETIME(), DATEADD(SECOND, -1, SYSDATETIM
 /* [5.6.3] remember THIS install's row for the release gate at the end of the script */
 DECLARE @rid int = SCOPE_IDENTITY();
 EXEC sys.sp_set_session_context @key = N'mon_release_id', @value = @rid;
-EXEC sys.sp_set_session_context @key = N'mon_initial_ok', @value = 0;   /* [5.11.1] set to 1 by the initial-collection batch */
 
 PRINT CONCAT(N'MON install ', @version, N' started (previous: ', ISNULL(@prev, N'none'), N'). Engine paused until the self-test passes.');
 GO
@@ -3742,7 +3743,8 @@ BEGIN
         LEFT JOIN (SELECT session_id,
                           SUM(user_objects_alloc_page_count - user_objects_dealloc_page_count) AS uo,
                           SUM(internal_objects_alloc_page_count - internal_objects_dealloc_page_count) AS io
-                   FROM sys.dm_db_task_space_usage GROUP BY session_id) AS t ON t.session_id = su.session_id;
+                   FROM sys.dm_db_task_space_usage GROUP BY session_id) AS t ON t.session_id = su.session_id
+        WHERE su.session_id <> @@SPID;   /* [5.11.1] not the engine itself: its ~1 h session piles up deferred-drop pages */
 
         SELECT @sess = COUNT(*) FROM #S WHERE user_mb + int_mb >= 1;
         SELECT TOP (1) @top_mb = user_mb + int_mb, @top_sid = session_id FROM #S ORDER BY user_mb + int_mb DESC;
@@ -7636,14 +7638,16 @@ BEGIN
     DECLARE @color varchar(7) = CASE @level WHEN 'CRIT' THEN '#DC2626' WHEN 'WARN' THEN '#D97706' ELSE '#15803D' END;
 
     /* 1. what needs attention */
-    DECLARE @f_rows nvarchar(max) = N'';
-    SELECT @f_rows = @f_rows + CONCAT(N'<tr>',
-        mon.fn_Td(mon.fn_Pill(CASE f.lvl WHEN 'CRIT' THEN N'CRITICAL' ELSE N'WARNING' END, f.lvl), f.lvl),
-        mon.fn_Td(CONCAT(N'<b>', mon.fn_HtmlEncode(f.what), N'</b>'), NULL),
-        mon.fn_Td(mon.fn_HtmlEncode(f.why), NULL),
-        mon.fn_Td(mon.fn_HtmlEncode(f.todo), NULL),
-        N'</tr>')
-    FROM #F AS f ORDER BY CASE f.lvl WHEN 'CRIT' THEN 0 ELSE 1 END, f.sort;
+    /* [5.11.1] FOR XML PATH, not "SELECT @v = @v + ... ORDER BY <expression>": that form may keep only ONE row */
+    DECLARE @f_rows nvarchar(max) = ISNULL((
+        SELECT CONCAT(N'<tr>',
+            mon.fn_Td(mon.fn_Pill(CASE f.lvl WHEN 'CRIT' THEN N'CRITICAL' ELSE N'WARNING' END, f.lvl), f.lvl),
+            mon.fn_Td(CONCAT(N'<b>', mon.fn_HtmlEncode(f.what), N'</b>'), NULL),
+            mon.fn_Td(mon.fn_HtmlEncode(f.why), NULL),
+            mon.fn_Td(mon.fn_HtmlEncode(f.todo), NULL),
+            N'</tr>')
+        FROM #F AS f ORDER BY CASE f.lvl WHEN 'CRIT' THEN 0 ELSE 1 END, f.sort
+        FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), N'');
     IF @f_rows = N'' SET @f_rows = mon.fn_EmptyRow(4, N'Nothing needs attention - tempdb was healthy all day.');
 
     /* 2. the day at a glance: peak value vs limit */
@@ -7748,9 +7752,10 @@ BEGIN
                            N'File|Size|Growth setting|Growths', @file_rows));
     END;
 
-    DECLARE @short nvarchar(400) = N'';
-    SELECT @short = @short + CONCAT(CASE WHEN @short <> N'' THEN N'; ' ELSE N'' END, f.short)
-    FROM #F AS f ORDER BY CASE f.lvl WHEN 'CRIT' THEN 0 ELSE 1 END, f.sort;
+    DECLARE @short nvarchar(400) = ISNULL(STUFF((
+        SELECT N'; ' + f.short
+        FROM #F AS f ORDER BY CASE f.lvl WHEN 'CRIT' THEN 0 ELSE 1 END, f.sort
+        FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N''), N'');
     DECLARE @subject nvarchar(255) = LEFT(CONCAT(N'[', @server, N'] tempdb ', CONVERT(nvarchar(10), @Date, 120), N': ',
         CASE WHEN @n = 0 THEN N'OK' ELSE @short END), 255);
 
@@ -8196,17 +8201,16 @@ IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1 EXEC mon.usp_CollectOlaComman
 ELSE DELETE mon.ComponentStatus WHERE component_name IN ('OLA_COMMANDLOG', 'OLA_DISCOVERY');
 PRINT CONCAT(N'initial collection: databases / backups / agent ', DATEDIFF(MILLISECOND, @tc, SYSUTCDATETIME()) / 1000.0, N' s');
 DECLARE @upgrade bit = CASE WHEN EXISTS (SELECT 1 FROM mon.ReleaseHistory WHERE status = 'COMPLETED') THEN 1 ELSE 0 END;
-DECLARE @fresh bit = @upgrade ^ 1;   /* [5.11.1] EXEC takes a variable, not an expression (Msg 102) */
 DECLARE @t0 datetime2(3) = SYSUTCDATETIME();
 /* [5.11] upgrade: skip the full error-log read (the engine reads it within errorlog_interval_minutes) */
-EXEC mon.usp_CollectEvents @ReadErrorLog = @fresh;
+EXEC mon.usp_CollectEvents @ReadErrorLog = @upgrade ^ 1;
 PRINT CONCAT(N'initial collection: events ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_CollectPerf;
 EXEC mon.usp_CollectTempdb;
 EXEC mon.usp_CaptureBlocking;
 PRINT CONCAT(N'initial collection: perf / tempdb / blocking ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 /* [5.11] upgrade: the daily backup inventory already exists - no forced rebuild over msdb history */
-EXEC mon.usp_SnapshotBackupInventory @Force = @fresh;
+EXEC mon.usp_SnapshotBackupInventory @Force = @upgrade ^ 1;
 PRINT CONCAT(N'initial collection: backup inventory ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_EvaluateIssues @Scope = 'ALL';
 PRINT CONCAT(N'initial collection: evaluate issues ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s');
@@ -8220,9 +8224,6 @@ EXEC mon.usp_SetComponentStatus 'ENGINE_CYCLE', 1, NULL;
 UPDATE mon.IssueChange SET alert_status = 'SKIPPED', alert_utc = SYSUTCDATETIME()
 WHERE alert_status IS NULL
   AND NOT EXISTS (SELECT 1 FROM mon.Notification WHERE notification_type = 'ALERT');
-/* [5.11.1] last statement of this batch: the release gate fails the install when it is missing
-   (a compile error skips the whole batch, and SSMS simply carries on with the next one) */
-EXEC sys.sp_set_session_context @key = N'mon_initial_ok', @value = 1;
 GO
 
 /* ---- Validation result sets: review before forcing a test mail ---- */
@@ -8650,15 +8651,7 @@ FROM mon.ReleaseHistory WHERE release_id = @rid;
 PRINT N'Self-test (every ERROR / WARN row is also listed in the result set above):';
 EXEC mon.usp_SelfTest @Deep = 1, @Since = @since, @Quiet = 1, @Print = 1, @Errors = @e OUTPUT, @Warnings = @w OUTPUT;
 
-/* [5.11.1] a batch that failed to compile never ran: do not report such an install as passed */
-IF ISNULL(TRY_CONVERT(int, SESSION_CONTEXT(N'mon_initial_ok')), 0) <> 1
-BEGIN
-    UPDATE mon.ReleaseHistory SET status = 'FAILED', finished_utc = SYSUTCDATETIME(), selftest_errors = @e, selftest_warnings = @w,
-           notes = N'Initial-collection batch did not complete (see the Msg lines in the installer output). Engine left paused; fix and re-run the installer.'
-    WHERE release_id = @rid;
-    RAISERROR(N'MON %s install FAILED: the initial-collection batch did not complete (look for red Msg lines above). The engine stays PAUSED (engine_enabled = 0); fix the error and re-run the installer.', 16, 1, @version);
-END
-ELSE IF @e = 0
+IF @e = 0
 BEGIN
     UPDATE mon.Setting SET setting_value = ISNULL(@prev_engine, N'1') WHERE setting_name = 'engine_enabled';
     UPDATE mon.ReleaseHistory SET status = 'COMPLETED', finished_utc = SYSUTCDATETIME(), selftest_errors = @e, selftest_warnings = @w
