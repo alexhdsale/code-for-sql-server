@@ -37,7 +37,7 @@ GO
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.11.1 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.11.2 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -99,7 +99,9 @@ GO
                     alert_recipients / report_recipients. Lighter on busy servers: the session runs with
                     DEADLOCK_PRIORITY LOW, an upgrade skips the full error-log read and the forced backup-inventory
                     rebuild (the engine does them in its next cycles), each install step prints its duration.
-             5.11.1: tempdb check mail listed only ONE finding when there were several (variable concatenation with
+             5.11.1: fix Msg 102 in the initial-collection batch (EXEC parameter = expression); the release gate fails
+                    when that batch did not run.
+             5.11.2: tempdb check mail listed only ONE finding when there were several (variable concatenation with
                     ORDER BY an expression); the engine's own session no longer shows as a top tempdb consumer.
 ================================================================================
 
@@ -245,7 +247,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.11.1';
+DECLARE @version varchar(20) = '5.11.2';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -273,6 +275,7 @@ VALUES (@version, 'INSTALLING', SYSUTCDATETIME(), DATEADD(SECOND, -1, SYSDATETIM
 /* [5.6.3] remember THIS install's row for the release gate at the end of the script */
 DECLARE @rid int = SCOPE_IDENTITY();
 EXEC sys.sp_set_session_context @key = N'mon_release_id', @value = @rid;
+EXEC sys.sp_set_session_context @key = N'mon_initial_ok', @value = 0;   /* [5.11.1] set to 1 by the initial-collection batch */
 
 PRINT CONCAT(N'MON install ', @version, N' started (previous: ', ISNULL(@prev, N'none'), N'). Engine paused until the self-test passes.');
 GO
@@ -8201,16 +8204,17 @@ IF ISNULL(mon.fn_SettingInt('ola_enabled'), 0) = 1 EXEC mon.usp_CollectOlaComman
 ELSE DELETE mon.ComponentStatus WHERE component_name IN ('OLA_COMMANDLOG', 'OLA_DISCOVERY');
 PRINT CONCAT(N'initial collection: databases / backups / agent ', DATEDIFF(MILLISECOND, @tc, SYSUTCDATETIME()) / 1000.0, N' s');
 DECLARE @upgrade bit = CASE WHEN EXISTS (SELECT 1 FROM mon.ReleaseHistory WHERE status = 'COMPLETED') THEN 1 ELSE 0 END;
+DECLARE @fresh bit = @upgrade ^ 1;   /* [5.11.1] EXEC takes a variable, not an expression (Msg 102) */
 DECLARE @t0 datetime2(3) = SYSUTCDATETIME();
 /* [5.11] upgrade: skip the full error-log read (the engine reads it within errorlog_interval_minutes) */
-EXEC mon.usp_CollectEvents @ReadErrorLog = @upgrade ^ 1;
+EXEC mon.usp_CollectEvents @ReadErrorLog = @fresh;
 PRINT CONCAT(N'initial collection: events ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_CollectPerf;
 EXEC mon.usp_CollectTempdb;
 EXEC mon.usp_CaptureBlocking;
 PRINT CONCAT(N'initial collection: perf / tempdb / blocking ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 /* [5.11] upgrade: the daily backup inventory already exists - no forced rebuild over msdb history */
-EXEC mon.usp_SnapshotBackupInventory @Force = @upgrade ^ 1;
+EXEC mon.usp_SnapshotBackupInventory @Force = @fresh;
 PRINT CONCAT(N'initial collection: backup inventory ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s'); SET @t0 = SYSUTCDATETIME();
 EXEC mon.usp_EvaluateIssues @Scope = 'ALL';
 PRINT CONCAT(N'initial collection: evaluate issues ', DATEDIFF(MILLISECOND, @t0, SYSUTCDATETIME()) / 1000.0, N' s');
@@ -8224,6 +8228,9 @@ EXEC mon.usp_SetComponentStatus 'ENGINE_CYCLE', 1, NULL;
 UPDATE mon.IssueChange SET alert_status = 'SKIPPED', alert_utc = SYSUTCDATETIME()
 WHERE alert_status IS NULL
   AND NOT EXISTS (SELECT 1 FROM mon.Notification WHERE notification_type = 'ALERT');
+/* [5.11.1] last statement of this batch: the release gate fails the install when it is missing
+   (a compile error skips the whole batch, and SSMS simply carries on with the next one) */
+EXEC sys.sp_set_session_context @key = N'mon_initial_ok', @value = 1;
 GO
 
 /* ---- Validation result sets: review before forcing a test mail ---- */
@@ -8651,7 +8658,15 @@ FROM mon.ReleaseHistory WHERE release_id = @rid;
 PRINT N'Self-test (every ERROR / WARN row is also listed in the result set above):';
 EXEC mon.usp_SelfTest @Deep = 1, @Since = @since, @Quiet = 1, @Print = 1, @Errors = @e OUTPUT, @Warnings = @w OUTPUT;
 
-IF @e = 0
+/* [5.11.1] a batch that failed to compile never ran: do not report such an install as passed */
+IF ISNULL(TRY_CONVERT(int, SESSION_CONTEXT(N'mon_initial_ok')), 0) <> 1
+BEGIN
+    UPDATE mon.ReleaseHistory SET status = 'FAILED', finished_utc = SYSUTCDATETIME(), selftest_errors = @e, selftest_warnings = @w,
+           notes = N'Initial-collection batch did not complete (see the Msg lines in the installer output). Engine left paused; fix and re-run the installer.'
+    WHERE release_id = @rid;
+    RAISERROR(N'MON %s install FAILED: the initial-collection batch did not complete (look for red Msg lines above). The engine stays PAUSED (engine_enabled = 0); fix the error and re-run the installer.', 16, 1, @version);
+END
+ELSE IF @e = 0
 BEGIN
     UPDATE mon.Setting SET setting_value = ISNULL(@prev_engine, N'1') WHERE setting_name = 'engine_enabled';
     UPDATE mon.ReleaseHistory SET status = 'COMPLETED', finished_utc = SYSUTCDATETIME(), selftest_errors = @e, selftest_warnings = @w
