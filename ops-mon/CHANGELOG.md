@@ -2,10 +2,9 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
-## 5.11.1 — 2026-12-03
-- **Fix:** 5.11.0 failed with `Msg 102 Incorrect syntax near '^'` (twice) in the initial-collection batch: `EXEC ... @param = @upgrade ^ 1` is not valid T-SQL. The whole batch was skipped (policy sync, initial collection, issue evaluation), yet the install reported "self-test passed". The value is now computed into a variable first.
-- **Release gate:** the install now fails, and the engine stays paused, when the initial-collection batch did not run to its end.
-- If you installed 5.11.0: run the 5.11.1 installer once; nothing else is needed.
+## 5.11.1 — 2026-12-07
+- Fix: the tempdb check mail said "2 things need attention" but listed only one, and the subject named only one. It now lists every finding.
+- The OPS.mon engine's own session is no longer listed under "Who used tempdb". Its hour-long session piled up deferred-drop pages, which showed as a fake 37 GB consumer running `waitfor delay`.
 
 ## 5.11.0 — 2026-12-03
 **Re-runnable on every server, gentler on busy servers.**
