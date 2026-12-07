@@ -1,6 +1,6 @@
 # OPS.mon 5.11 — SQL Server Monitoring: Operations & User Guide
 
-> **Version:** OPS.mon **5.11.0** · MON Editor **1.1.1** · updated 2026-12-07 · **Database:** OPS · **Schema:** mon · **Platform:** Amazon RDS for SQL Server 2016 SP2+ · **Owner:** DBA team (Aleksey Kokit)<br>**Source, installer, tools:** [github.com/alexhdsale/code-for-sql-server → ops-mon](https://github.com/alexhdsale/code-for-sql-server/tree/main/ops-mon) · **MON Editor download:** [MON-Editor.exe](https://github.com/alexhdsale/code-for-sql-server/releases/latest/download/MON-Editor.exe)
+> **Version:** OPS.mon **5.11.1** · MON Editor **1.1.1** · updated 2026-12-07 · **Database:** OPS · **Schema:** mon · **Platform:** Amazon RDS for SQL Server 2016 SP2+ · **Owner:** DBA team (Aleksey Kokit)<br>**Source, installer, tools:** [github.com/alexhdsale/code-for-sql-server → ops-mon](https://github.com/alexhdsale/code-for-sql-server/tree/main/ops-mon) · **MON Editor download:** [MON-Editor.exe](https://github.com/alexhdsale/code-for-sql-server/releases/latest/download/MON-Editor.exe)
 
 > **At a glance:** OPS.mon watches every SQL Server on RDS from inside the server (schema `mon` in database `OPS`) and mails **only when something changes**: a problem opens, gets worse, or is resolved. It covers backups, blocking, jobs, transactions, storage, tempdb, CPU, I/O, configuration drift and the monitoring itself. A desktop app (MON Editor) shows everything on one screen and switches checks on or off.
 
@@ -8,6 +8,7 @@
 
 | Version | Date | Change | Why it matters |
 |---|---|---|---|
+| 5.11.1 | 2026-12-07 | tempdb check mail now lists **every** finding (it showed only one of several). The engine itself is no longer listed as a top tempdb user. | Correct, complete daily mail. |
 | 5.11.0 | 2026-12-03 | Installer is **re-runnable on every server**: it keeps the existing `server_label`, mail profile and recipients. It asks for `@NewServerLabel` only on a new server. Lighter upgrade: `DEADLOCK_PRIORITY LOW`, no full error-log read, no forced backup-inventory rebuild, and a timing per step. | One file for all servers, no accidental renames, less load on busy production. |
 | 5.10.1 | 2026-12-03 | Quiet install output: no `sysmail_profile` permission message on RDS. `Install-OpsMon.ps1` hides the informational 8153 warnings. | Clean Messages tab. |
 | 5.10.0 | 2026-12-03 | **I/O alerts only for sustained pressure**: 200 ms or more for 5 minutes, ONE alert per server, held 15 min. The **daily tempdb email is sent only when needed**, in plain words; the before/after RCSI section is removed. Fixed the TEMPDB collector overflow. | Far fewer emails; each one is actionable. |
@@ -86,6 +87,34 @@ Default state after a 5.11 install. Switch any check per database or per server 
 | **Slow storage** alert (5.10) | Any file ≥ 200 ms per I/O for ≥ 5 min | ONE alert per episode with the 5 slowest files and what to check (CloudWatch ReadLatency/WriteLatency, DiskQueueDepth, IOPS/throughput limit, heavy jobs). |
 | Watchdog | MON - Engine has not completed a cycle for 15 min | CRITICAL: monitoring is not running. |
 
+## Email examples – how to read them
+
+*Screenshots of real mails are on the internal Confluence page.*
+
+### Example 1 – CRITICAL alert (blocking)
+
+| Part | How to read it |
+|---|---|
+| Subject | `[MS-APP-PROD] CRITICAL: Blocking 5h 04m – session 328 (sql_ms_admin) blocking 11 session(s) in FrontOffice …`: server, worst severity, the top line. "(+N more)" means more lines inside. |
+| Red banner | CRITICAL in this mail; orange = WARNING only; green = only RESOLVED lines. "7 changes" = lines in this mail. |
+| **New / escalated** | Only what opened or got worse since the last mail. Each line: severity, NEW/ESCALATED, category, what happened, database, first seen / open for. |
+| Blocking line | **Head** = the blocker (status, open transactions and since when, host, program). **Wait** = what the victims wait on: `LCK_M_X on APPLICATION: …[<resource>]` is an `sp_getapplock` application lock, not a table lock. **Head SQL** = what the blocker runs. Here two loader sessions held exclusive applocks with `@LockTimeout = -1` (wait forever) for 5 h, so 10–11 sessions queued behind each. |
+| ERRORLOG lines | `FlushCache: cleaned up … bufs … in 81474 ms`: a checkpoint took 80–100 s, which means the storage was slow at 04:49–04:57. Compare with the Slow storage alert and the CloudWatch WriteLatency at that time. |
+| TEMPDB line | *Transaction holding the version store for 1h 19m*: an open transaction keeps row versions in tempdb. Commit it or ask the owner to. |
+| **Resolved** | Issues that were mailed before and are now clear, with how long they were open. No further mail for them. |
+| What to do | Look at the head session first: `EXEC sp_WhoIsActive @get_locks = 1;`. Kill it only with the owner's OK. To silence a known window: `EXEC OPS.mon.usp_MuteIssue @KeyPattern = N'BLOCKING:%', @Hours = 4, @Reason = N'nightly load';` |
+
+### Example 2 – daily tempdb check (5.10+)
+
+| Part | How to read it |
+|---|---|
+| Subject | `[MS-APP-PROD] tempdb 2026-12-03: tempdb disk 157 ms`: the day checked and the findings in short. No mail = tempdb was healthy. |
+| What needs attention | One row per finding: what happened, why it matters, what to do. Here tempdb **writes averaged 157 ms** per I/O (healthy < 20 ms), and **one session used 90.65 GB = 66 %** of tempdb. Before 5.11.1 the mail could list only one of several findings; it now lists them all. |
+| The day at a glance | The peak of each metric against its limit; **CHECK** marks the ones over the limit. |
+| Who used tempdb | The biggest tempdb users of the day, with login, host, program and statement. Here: an ad-hoc SSMS query (`SELECT TOP 1000 * … ORDER BY <unindexed column>` → a 90 GB sort spill; an index on that column fixes it) and a Tableau report (39 GB). SQL Agent loop jobs (one session that runs for hours) can show large cumulative numbers. |
+
+> Every email ends with `SELECT * FROM OPS.mon.vw_ActiveIssues;`. The same issues are in MON Editor → **Issues**, where you can acknowledge, mute or resolve them.
+
 # 5. Install / upgrade
 
 > **Re-runnable (5.11):** the same `MON_Install.sql` runs on every server. A server that already runs OPS.mon **keeps** its `server_label`, mail profile and recipients. Only a **new** server needs its name in the first line. Without it, the script stops at once and changes nothing.
@@ -98,7 +127,7 @@ DECLARE @NewServerLabel nvarchar(128) = N'MS-APP-PROD';   /* <<< new server only
 
 1. Download [install/MON_Install.sql](https://github.com/alexhdsale/code-for-sql-server/blob/main/ops-mon/install/MON_Install.sql) (or the repo ZIP).
 2. Connect to the RDS endpoint with the master login, open the file, and press **F5** (whole file).
-3. The last Messages line must read: `MON 5.11.0 installed: self-test passed (0 warning(s)). Engine resumed …`
+3. The last Messages line must read: `MON 5.11.1 installed: self-test passed (0 warning(s)). Engine resumed …`
 4. Order: **STG first**, then PROD.
 
 ### Option B – many servers: Install-OpsMon.ps1
@@ -127,7 +156,7 @@ PASS means `mon.ReleaseHistory` shows the new version as COMPLETED. Logs are wri
 
 ```sql
 SELECT TOP (3) version, status, started_server_time, selftest_errors, selftest_warnings
-FROM OPS.mon.ReleaseHistory ORDER BY release_id DESC;                    -- 5.11.0 COMPLETED
+FROM OPS.mon.ReleaseHistory ORDER BY release_id DESC;                    -- 5.11.1 COMPLETED
 SELECT setting_name, setting_value FROM OPS.mon.Setting
 WHERE setting_name IN ('server_label','engine_enabled','diff_backup_enabled','ola_enabled','io_latency_warn_ms','tempdb_report_mode');
 SELECT TOP (4) j.name, a.start_execution_date, a.stop_execution_date        -- Engine running = empty stop date
