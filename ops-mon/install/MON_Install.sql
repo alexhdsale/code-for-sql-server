@@ -37,7 +37,7 @@ GO
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.12.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.12.1 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -101,6 +101,9 @@ GO
                     rebuild (the engine does them in its next cycles), each install step prints its duration.
              5.11.1: fix Msg 102 in the initial-collection batch (EXEC parameter = expression); the release gate fails
                     when that batch did not run.
+             5.12.1: backup retention GAPS = only a LOG chain break (LSN) after the newest FULL (CRITICAL); slow
+                     intervals and breaks closed by a later FULL are history (shown, never alerted);
+                     mon.usp_ShowConfigDrift (baseline vs current, who altered the database).
              5.12.0: DDL change tracking (mon.DdlEvent, XE session MON_DDL or the default trace: who / what / where /
                      when / statement), self-healing (mon.usp_SelfHeal hourly: re-enables jobs, restarts the engine,
                      the DDL session and Database Mail; mon.SelfHealLog).
@@ -252,7 +255,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.12.0';
+DECLARE @version varchar(20) = '5.12.1';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -1440,6 +1443,9 @@ GO
 IF COL_LENGTH(N'mon.BackupInventoryDaily', N'files_total') IS NULL
     ALTER TABLE mon.BackupInventoryDaily ADD files_total int NULL, files_24h int NULL, files_on_storage int NULL,
                                              storage_days int NULL, storage_basis varchar(20) NULL;
+GO
+IF COL_LENGTH(N'mon.BackupInventoryDaily', N'open_breaks') IS NULL       /* [5.12.1] LSN breaks in the LOG chain */
+    ALTER TABLE mon.BackupInventoryDaily ADD chain_breaks int NULL, open_breaks int NULL, last_full_utc datetime2(0) NULL;
 GO
 IF COL_LENGTH(N'mon.DatabaseStatus', N'checkdb_source') IS NULL
     ALTER TABLE mon.DatabaseStatus ADD checkdb_source varchar(20) NULL;   /* DBPROPERTY | DBINFO */
@@ -4796,21 +4802,24 @@ BEGIN
 
             /* Retention / inventory (from the latest daily snapshot - cheap). */
             INSERT #Issue(issue_key, category, severity, is_event, database_name, title, detail)
-            SELECT CONCAT(N'RETENTION:', r.backup_type, N':', r.database_name), 'BACKUP', 'WARNING', 0, r.database_name,
+            SELECT CONCAT(N'RETENTION:', r.backup_type, N':', r.database_name), 'BACKUP',
+                   CASE WHEN r.status = 'GAPS' THEN 'CRITICAL' ELSE 'WARNING' END, 0, r.database_name,
                    CASE r.status
                         WHEN 'NONE'  THEN CONCAT(N'No ', r.backup_type, N' backups recorded: ', r.database_name)
                         WHEN 'SHORT' THEN CONCAT(r.backup_type, N' backup history only ', r.retention_days, N' of ', r.target_days,
                                                  N' days: ', r.database_name)
                         WHEN 'POLICY' THEN CONCAT(r.backup_type, N' storage lifecycle (', r.storage_days, N' d) is shorter than required retention (',
                                                   r.target_days, N' d): ', r.database_name)
-                        ELSE CONCAT(r.gaps, N' gap(s) in ', r.backup_type, N' backup chain: ', r.database_name) END,
+                        ELSE CONCAT(N'LOG backup chain broken after the last FULL (', r.open_breaks,
+                                    N' LSN break(s)) - point-in-time restore not possible until a new FULL: ', r.database_name) END,
                    CONCAT(N'Snapshot ', CONVERT(nvarchar(10), r.snapshot_date, 120), N': ', r.backup_count, N' backups, oldest ',
                           ISNULL(mon.fn_FmtLocal(r.oldest_utc, @tz), N'-'), N', newest ', ISNULL(mon.fn_FmtLocal(r.newest_utc, @tz), N'-'),
                           N', source ', ISNULL(r.source_name, N'-'),
                           N'. Target: mon.DatabaseCheck.retention_days (default setting backup_retention_target_days).')
             FROM mon.BackupInventoryDaily AS r
             WHERE r.snapshot_date = (SELECT MAX(snapshot_date) FROM mon.BackupInventoryDaily)
-              AND r.status IN ('NONE', 'SHORT', 'GAPS', 'POLICY');
+              AND r.status IN ('NONE', 'SHORT', 'GAPS', 'POLICY')
+              AND (r.status <> 'GAPS' OR ISNULL(r.open_breaks, 0) > 0);   /* [5.12.1] snapshots before 5.12.1 counted old gaps */
 
             IF EXISTS (SELECT 1 FROM #CompOk WHERE component_name = 'BACKUPS')
                AND EXISTS (SELECT 1 FROM #CompOk WHERE component_name = 'DATABASE_STATE')
@@ -5514,32 +5523,40 @@ WITH Z AS
            CONVERT(varchar(20), 'MSDB') AS src,
            CONVERT(datetime2(0), DATEADD(MINUTE, -Z.tz_off_min, b.backup_finish_date)) AS t,
            CONVERT(bigint, COALESCE(b.compressed_backup_size, b.backup_size)) AS bytes,
-           ISNULL(mf.n, 1) AS files, CONVERT(int, NULL) AS on_storage
+           ISNULL(mf.n, 1) AS files, CONVERT(int, NULL) AS on_storage,
+           CONVERT(numeric(25,0), b.first_lsn) AS first_lsn, CONVERT(numeric(25,0), b.last_lsn) AS last_lsn
     FROM msdb.dbo.backupset AS b
     CROSS JOIN Z
     LEFT JOIN (SELECT media_set_id, COUNT(*) AS n FROM msdb.dbo.backupmediafamily GROUP BY media_set_id) AS mf
            ON mf.media_set_id = b.media_set_id
     WHERE b.type IN ('D', 'I', 'L')
+      AND NOT (b.type = 'L' AND b.is_copy_only = 1)        /* [5.12.1] copy-only log backups are not part of the chain */
       AND b.backup_finish_date >= DATEADD(DAY, -400, GETDATE())
     UNION ALL
     /* RDS native backup to S3 (task history kept ~36 days by AWS) */
     SELECT r.database_name, CASE WHEN r.task_type = N'BACKUP_DB' THEN 'FULL' ELSE 'DIFF' END, 'RDS_TASK',
-           r.last_updated_utc, CONVERT(bigint, NULL), 1, CONVERT(int, NULL)
+           r.last_updated_utc, CONVERT(bigint, NULL), 1, CONVERT(int, NULL), CONVERT(numeric(25,0), NULL), CONVERT(numeric(25,0), NULL)
     FROM mon.RdsTask AS r
     WHERE r.lifecycle = N'SUCCESS' AND r.task_type IN (N'BACKUP_DB', N'BACKUP_DB_DIFFERENTIAL')
       AND r.database_name IS NOT NULL AND r.last_updated_utc IS NOT NULL
     UNION ALL
     /* RDS automated log backups: on_storage = RDS still lists the file (daily full scan) */
     SELECT t.database_name, 'LOG', 'RDS_TLOG', t.backup_file_time_utc, t.file_size_bytes, 1,
-           CASE WHEN t.last_seen_utc >= DATEADD(HOUR, -26, Z.now_utc) THEN 1 ELSE 0 END
+           CASE WHEN t.last_seen_utc >= DATEADD(HOUR, -26, Z.now_utc) THEN 1 ELSE 0 END,
+           CONVERT(numeric(25,0), NULL), CONVERT(numeric(25,0), NULL)
     FROM mon.TlogBackup AS t
     CROSS JOIN Z
     WHERE t.backup_file_time_utc >= DATEADD(DAY, -35, Z.now_utc)
     UNION ALL
     /* Ola Hallengren DatabaseBackup (dbo.CommandLog) */
-    SELECT o.database_name, o.backup_type, 'OLA', o.end_utc, CONVERT(bigint, NULL), ISNULL(o.file_count, 1), CONVERT(int, NULL)
+    SELECT o.database_name, o.backup_type, 'OLA', o.end_utc, CONVERT(bigint, NULL), ISNULL(o.file_count, 1), CONVERT(int, NULL),
+           CONVERT(numeric(25,0), NULL), CONVERT(numeric(25,0), NULL)
     FROM mon.OlaCommand AS o
     WHERE o.backup_type IS NOT NULL AND ISNULL(o.error_number, 0) = 0 AND o.end_utc IS NOT NULL AND o.database_name IS NOT NULL
+), LastFull AS
+(
+    /* [5.12.1] newest FULL from any source: a chain break before it is closed (history only) */
+    SELECT Ev.database_name, MAX(Ev.t) AS last_full_utc FROM Ev WHERE Ev.btype = 'FULL' GROUP BY Ev.database_name
 ), Ranked AS
 (
     /* per database/type keep only the source with the most rows (no double counting) - one pass */
@@ -5551,8 +5568,9 @@ WITH Z AS
     FROM Ranked AS R
 ), E0 AS
 (
-    SELECT P.database_name, P.btype, P.src, P.t, P.bytes, P.files, P.on_storage,
-           LAG(P.t) OVER (PARTITION BY P.database_name, P.btype ORDER BY P.t) AS prev_t
+    SELECT P.database_name, P.btype, P.src, P.t, P.bytes, P.files, P.on_storage, P.first_lsn,
+           LAG(P.t) OVER (PARTITION BY P.database_name, P.btype ORDER BY P.t) AS prev_t,
+           LAG(P.last_lsn) OVER (PARTITION BY P.database_name, P.btype ORDER BY P.t) AS prev_last_lsn
     FROM Picked AS P
     WHERE P.src_rank = 1
 ), E AS
@@ -5565,9 +5583,16 @@ WITH Z AS
                  AND E0.t >= DATEADD(DAY, -k.target_days, Z.now_utc)
                  AND DATEDIFF(MINUTE, E0.prev_t, E0.t) > 1.25 * CASE E0.btype WHEN 'FULL' THEN k.full_sla ELSE k.log_sla END
                 THEN 1 ELSE 0 END AS is_gap,
-           CASE WHEN E0.t >= DATEADD(HOUR, -24, Z.now_utc) THEN E0.files ELSE 0 END AS files_24h_row
+           CASE WHEN E0.t >= DATEADD(HOUR, -24, Z.now_utc) THEN E0.files ELSE 0 END AS files_24h_row,
+           /* [5.12.1] real LOG chain break: this backup does not start where the previous one ended (LSN) */
+           CASE WHEN E0.btype = 'LOG' AND E0.src = 'MSDB' AND E0.prev_last_lsn IS NOT NULL AND E0.first_lsn > E0.prev_last_lsn
+                 AND E0.t >= DATEADD(DAY, -k.target_days, Z.now_utc) THEN 1 ELSE 0 END AS is_break,
+           /* open = no FULL backup after the break started: point-in-time restore from the latest FULL is broken */
+           CASE WHEN E0.btype = 'LOG' AND E0.src = 'MSDB' AND E0.prev_last_lsn IS NOT NULL AND E0.first_lsn > E0.prev_last_lsn
+                 AND (lf.last_full_utc IS NULL OR lf.last_full_utc <= E0.prev_t) THEN 1 ELSE 0 END AS is_open_break
     FROM E0
     JOIN Cfg AS k ON k.database_name = E0.database_name
+    LEFT JOIN LastFull AS lf ON lf.database_name = E0.database_name
     CROSS JOIN Z
 ), A AS
 (
@@ -5580,7 +5605,9 @@ WITH Z AS
            SUM(E.files_24h_row) AS files_24h,
            SUM(CASE WHEN E.on_storage = 1 THEN E.files ELSE 0 END) AS files_listed,
            SUM(E.files_in_policy_row) AS files_in_policy,
-           SUM(E.is_gap) AS gaps_raw
+           SUM(E.is_gap) AS gaps_raw,
+           SUM(E.is_break) AS breaks_raw,
+           SUM(E.is_open_break) AS open_breaks_raw
     FROM E
     GROUP BY E.database_name, E.btype
 )
@@ -5588,7 +5615,9 @@ SELECT c.database_name, bt.btype AS backup_type,
        a.source_name, ISNULL(a.backup_count, 0) AS backup_count, a.oldest_utc, a.newest_utc,
        CONVERT(decimal(9,1), DATEDIFF(MINUTE, a.oldest_utc, Z.now_utc) / 1440.0) AS retention_days,
        c.target_days,
-       /* gaps inside the target window: interval longer than 1.25 x SLA (FULL and LOG only) */
+       /* [5.12.1] historical slow intervals inside the target window (> 1.25 x SLA, FULL and LOG): information only -
+          the next backup closed them (a late LOG backup still contains every log record; a missed FULL is covered by the
+          previous FULL + logs). An interval that is still open is the FULL / LOG SLA check's job. */
        CASE WHEN bt.btype = 'DIFF' THEN NULL ELSE a.gaps_raw END AS gaps,
        a.avg_interval_min, a.avg_bytes, a.total_bytes,
        ISNULL(a.files_total, 0) AS files_total, ISNULL(a.files_24h, 0) AS files_24h,
@@ -5610,13 +5639,18 @@ SELECT c.database_name, bt.btype AS backup_type,
                 AND ISNULL(c.create_date_utc, '19000101') < DATEADD(DAY, -c.target_days, Z.now_utc) THEN 'SHORT'
            /* declared storage lifecycle deletes files before the required retention */
            WHEN c.storage_days IS NOT NULL AND c.storage_days < c.target_days AND ISNULL(a.source_name, '') <> 'RDS_TLOG' THEN 'POLICY'
-           WHEN bt.btype <> 'DIFF' AND a.gaps_raw > 0 THEN 'GAPS'
+           /* [5.12.1] GAPS = the LOG chain is broken (LSN) AFTER the newest FULL: take a FULL backup */
+           WHEN bt.btype = 'LOG' AND a.open_breaks_raw > 0 THEN 'GAPS'
            ELSE 'OK'
-       END AS status
+       END AS status,
+       CASE WHEN bt.btype = 'LOG' THEN ISNULL(a.breaks_raw, 0) END AS chain_breaks,
+       CASE WHEN bt.btype = 'LOG' THEN ISNULL(a.open_breaks_raw, 0) END AS open_breaks,
+       lf.last_full_utc
 FROM Cfg AS c
 CROSS JOIN Z
 CROSS JOIN (VALUES ('FULL'), ('DIFF'), ('LOG')) AS bt(btype)
-LEFT JOIN A AS a ON a.database_name = c.database_name AND a.btype = bt.btype;
+LEFT JOIN A AS a ON a.database_name = c.database_name AND a.btype = bt.btype
+LEFT JOIN LastFull AS lf ON lf.database_name = c.database_name;
 GO
 
 /* Daily snapshot (called by the hourly job; idempotent per day). Also feeds RETENTION issues. */
@@ -5634,11 +5668,11 @@ BEGIN
         INSERT mon.BackupInventoryDaily(snapshot_date, database_name, backup_type, status, source_name, backup_count,
                                         oldest_utc, newest_utc, retention_days, target_days, gaps, avg_interval_min,
                                         avg_bytes, total_bytes, files_total, files_24h, files_on_storage,
-                                        storage_days, storage_basis)
+                                        storage_days, storage_basis, chain_breaks, open_breaks, last_full_utc)
         SELECT @today, r.database_name, r.backup_type, r.status, r.source_name, r.backup_count,
                r.oldest_utc, r.newest_utc, r.retention_days, r.target_days, r.gaps, r.avg_interval_min,
                r.avg_bytes, r.total_bytes, r.files_total, r.files_24h, r.files_on_storage,
-               r.storage_days, r.storage_basis
+               r.storage_days, r.storage_basis, r.chain_breaks, r.open_breaks, r.last_full_utc
         FROM mon.vw_BackupRetention AS r;
         EXEC mon.usp_SetComponentStatus 'BACKUP_INVENTORY', 1, @started;
     END TRY
@@ -5647,6 +5681,10 @@ BEGIN
         EXEC mon.usp_SetComponentStatus 'BACKUP_INVENTORY', 0, @started, @en, @em;
     END CATCH;
 END;
+GO
+
+/* [5.12.1] snapshots taken before 5.12.1 marked any slow interval as GAPS; only an open LOG chain break is GAPS now */
+UPDATE mon.BackupInventoryDaily SET status = 'OK' WHERE status = 'GAPS' AND open_breaks IS NULL;
 GO
 
 /*
@@ -5807,12 +5845,12 @@ BEGIN
                      files_total bigint, files_24h bigint, files_on_storage bigint, storage_basis nvarchar(100),
                      total_bytes decimal(38,0), oldest_utc datetime2(3), newest_utc datetime2(3),
                      retention_days int, target_days int, gaps int, avg_interval_min bigint, avg_bytes decimal(38,0),
-                     storage_days int, source_name nvarchar(40));
+                     storage_days int, source_name nvarchar(40), chain_breaks int, open_breaks int, last_full_utc datetime2(0));
     IF @Live = 1
         INSERT #R
         SELECT r.database_name, r.backup_type, r.status, r.backup_count, r.files_total, r.files_24h, r.files_on_storage,
                r.storage_basis, r.total_bytes, r.oldest_utc, r.newest_utc, r.retention_days, r.target_days, r.gaps,
-               r.avg_interval_min, r.avg_bytes, r.storage_days, r.source_name
+               r.avg_interval_min, r.avg_bytes, r.storage_days, r.source_name, r.chain_breaks, r.open_breaks, r.last_full_utc
         FROM mon.vw_BackupRetention AS r
         WHERE r.database_name LIKE @Database;
     ELSE
@@ -5827,7 +5865,13 @@ BEGIN
     IF @Live = 1
         SELECT r.database_name AS [Database], r.backup_type AS [Type], r.status AS [Status], r.backup_count AS [Count],
                mon.fn_UtcToLocal(r.oldest_utc, @tz) AS [Oldest (local)], mon.fn_UtcToLocal(r.newest_utc, @tz) AS [Newest (local)],
-               r.retention_days AS [Retention days], r.target_days AS [Target days], r.gaps AS [Gaps],
+               r.retention_days AS [Retention days], r.target_days AS [Target days],
+               CASE WHEN r.open_breaks > 0 THEN CONCAT(r.open_breaks, N' OPEN chain break(s) - take a FULL backup')
+                    WHEN r.chain_breaks > 0 THEN CONCAT(r.chain_breaks, N' old chain break(s), closed by FULL ',
+                                                        CONVERT(varchar(16), mon.fn_UtcToLocal(r.last_full_utc, @tz), 120),
+                                                        N' (no point-in-time restore inside the break)')
+                    WHEN r.gaps > 0 THEN CONCAT(r.gaps, N' slow interval(s), history only')
+                    ELSE N'' END AS [Gaps (history)],
                mon.fn_Duration(r.avg_interval_min * 60) AS [Avg interval],
                CONVERT(decimal(19,2), r.avg_bytes / 1073741824.0) AS [Avg GB], CONVERT(decimal(19,2), r.total_bytes / 1073741824.0) AS [Total GB],
                r.files_total AS [Files made], r.files_24h AS [Files 24h], r.files_on_storage AS [Files on storage],
@@ -6740,8 +6784,10 @@ BEGIN
                    mon.fn_Td(CONCAT(N'<b>', mon.fn_HtmlEncode(r.database_name), N'</b>'), NULL),
                    mon.fn_Td(mon.fn_Pill(r.backup_type, CASE r.backup_type WHEN 'FULL' THEN 'INFO' ELSE 'NA' END), NULL),
                    mon.fn_Td(CONCAT(N'<b>', FORMAT(r.backup_count, N'N0'), N'</b>',
-                                    CASE WHEN r.gaps > 0 THEN mon.fn_Small(CONCAT(N'<br>', r.gaps, N' gap(s)')) END),
-                             CASE WHEN r.status = 'NONE' THEN 'CRIT' WHEN r.status = 'GAPS' THEN 'WARN' END),
+                                    CASE WHEN r.status = 'GAPS' THEN mon.fn_Small(CONCAT(N'<br>', r.open_breaks, N' open chain break(s)'))
+                                         WHEN r.chain_breaks > 0 THEN mon.fn_Small(CONCAT(N'<br>', r.chain_breaks, N' old break(s), closed by FULL'))
+                                         WHEN r.gaps > 0 THEN mon.fn_Small(CONCAT(N'<br>', r.gaps, N' slow interval(s), history')) END),
+                             CASE WHEN r.status = 'NONE' THEN 'CRIT' WHEN r.status = 'GAPS' THEN 'CRIT' END),
                    mon.fn_Td(CONCAT(FORMAT(ISNULL(r.files_total, 0), N'N0'),
                                     mon.fn_Small(CONCAT(N'<br>', FORMAT(ISNULL(r.files_24h, 0), N'N0'), N' in 24h'))), NULL),
                    mon.fn_Td(CASE WHEN r.files_on_storage IS NULL THEN mon.fn_Small(N'not declared')
@@ -6762,8 +6808,8 @@ BEGIN
                                             THEN CONCAT(FORMAT(r.total_bytes / 1099511627776.0, N'N1'), N' TB')
                                             ELSE CONCAT(FORMAT(r.total_bytes / 1073741824.0, N'N1'), N' GB') END), NULL),
                    mon.fn_Td(mon.fn_Pill(CASE r.status WHEN 'SHORT' THEN N'< TARGET' WHEN 'POLICY' THEN N'POLICY < TARGET'
-                                                       WHEN 'GAPS' THEN CONCAT(r.gaps, N' GAPS') ELSE r.status END,
-                                         CASE r.status WHEN 'OK' THEN 'OK' WHEN 'GAPS' THEN 'WARN' ELSE 'CRIT' END), NULL),
+                                                       WHEN 'GAPS' THEN N'CHAIN BROKEN' ELSE r.status END,
+                                         CASE r.status WHEN 'OK' THEN 'OK' ELSE 'CRIT' END), NULL),
                    N'</tr>')
             FROM mon.BackupInventoryDaily AS r
             WHERE r.snapshot_date = @snap AND r.status NOT IN ('OFF', 'N/A')
@@ -6774,7 +6820,7 @@ BEGIN
         ).value('(./text())[1]', 'nvarchar(max)');
         SET @body += mon.fn_Section(N'Backup retention & inventory - how many backups exist and how far back they go',
             CONCAT(N'Per database and backup type, problems first. Red = history shorter than target, no backups, or storage policy shorter than target; ',
-                   N'amber = gaps longer than 1.25 x SLA inside the target window. Target: mon.DatabaseCheck.retention_days (default ',
+                   N'CHAIN BROKEN = LOG backups do not connect (LSN) after the newest FULL: take a FULL backup. Older breaks and slow intervals are shown small, as history (nothing to fix). Target: mon.DatabaseCheck.retention_days (default ',
                    ISNULL(mon.fn_Setting('backup_retention_target_days'), N'7'), N' d). Sources: msdb, RDS native task status, ',
                    N'rds_fn_list_tlog_backup_metadata, Ola CommandLog. Full grid: EXEC OPS.mon.usp_ShowBackupRetention;',
                    CASE WHEN @n > 24 THEN CONCAT(N' More than 24 rows: only exceptions shown; ', ISNULL(@ret_ok, 0), N' rows are OK.') END),
@@ -8406,6 +8452,47 @@ BEGIN
 END;
 GO
 
+/* [5.12.1] Configuration drift: every watched database property, its accepted baseline and its current value.
+   EXEC OPS.mon.usp_ShowConfigDrift;                 -- all databases, drift first
+   EXEC OPS.mon.usp_ShowConfigDrift @OnlyDrift = 1;  -- only what changed */
+CREATE OR ALTER PROCEDURE mon.usp_ShowConfigDrift
+    @OnlyDrift bit = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @tz nvarchar(100) = ISNULL(mon.fn_Setting('display_time_zone'), N'Eastern Standard Time');
+    SELECT b.database_name, b.property_name, b.baseline_value, c.property_value AS current_value,
+           CASE WHEN ISNULL(b.baseline_value, N'~') <> ISNULL(c.property_value, N'~') THEN 'DRIFT' ELSE 'OK' END AS status,
+           CONVERT(varchar(16), mon.fn_UtcToLocal(b.accepted_utc, @tz), 120) AS baseline_accepted, b.accepted_by,
+           CONVERT(varchar(16), mon.fn_UtcToLocal(i.first_seen_utc, @tz), 120) AS drift_seen,
+           d.login_name AS last_alter_by, CONVERT(varchar(16), mon.fn_UtcToLocal(d.event_utc, @tz), 120) AS last_alter_at,
+           d.sql_text AS last_alter_statement
+    FROM mon.DatabaseConfigBaseline AS b
+    JOIN mon.DatabaseStatus AS s ON s.database_name = b.database_name AND s.is_present = 1
+    CROSS APPLY (SELECT CASE b.property_name
+                            WHEN 'recovery_model'      THEN CONVERT(nvarchar(256), s.recovery_model)
+                            WHEN 'compatibility_level' THEN CONVERT(nvarchar(256), s.compatibility_level)
+                            WHEN 'owner_name'          THEN CONVERT(nvarchar(256), s.owner_name)
+                            WHEN 'page_verify'         THEN CONVERT(nvarchar(256), s.page_verify)
+                            WHEN 'auto_close'          THEN CONVERT(nvarchar(256), s.is_auto_close_on)
+                            WHEN 'auto_shrink'         THEN CONVERT(nvarchar(256), s.is_auto_shrink_on)
+                            WHEN 'read_only'           THEN CONVERT(nvarchar(256), s.is_read_only)
+                            WHEN 'rcsi'                THEN CONVERT(nvarchar(256), s.is_rcsi_on)
+                            WHEN 'snapshot_isolation'  THEN CONVERT(nvarchar(256), s.snapshot_isolation)
+                            WHEN 'user_access'         THEN CONVERT(nvarchar(256), s.user_access_desc)
+                        END AS property_value) AS c
+    LEFT JOIN mon.Issue AS i ON i.issue_key = CONCAT(N'DRIFT:', b.database_name, N':', b.property_name) AND i.is_active = 1
+    OUTER APPLY (SELECT TOP (1) e.login_name, e.event_utc, e.sql_text
+                 FROM mon.DdlEvent AS e
+                 WHERE e.object_type = N'DATABASE' AND e.action = 'ALTER'
+                   AND (e.object_name = b.database_name OR e.database_name = b.database_name)
+                 ORDER BY e.event_utc DESC) AS d
+    WHERE @OnlyDrift = 0 OR ISNULL(b.baseline_value, N'~') <> ISNULL(c.property_value, N'~')
+    ORDER BY CASE WHEN ISNULL(b.baseline_value, N'~') <> ISNULL(c.property_value, N'~') THEN 0 ELSE 1 END,
+             b.database_name, b.property_name;
+END;
+GO
+
 /* =============================================================================
    SECTION 13  -  SQL AGENT JOBS  (msdb; RDS-safe: only documented Agent procs)
    ============================================================================= */
@@ -8965,7 +9052,7 @@ BEGIN
                  (N'mon.usp_SendSummary'), (N'mon.usp_RunScheduledEmails'), (N'mon.usp_AckIssue'), (N'mon.usp_ResolveIssue'), (N'mon.usp_ShowDataRetention'),
                  (N'mon.TempdbSample'), (N'mon.TempdbDaily'), (N'mon.RcsiCutover'), (N'mon.usp_CollectTempdb'), (N'mon.usp_SnapshotTempdbDaily'),
                  (N'mon.usp_SendTempdbReport'), (N'mon.usp_RunTempdbReport'), (N'mon.FileStatsRecent'), (N'mon.usp_SetRcsiCutover'), (N'mon.usp_ShowTempdb'),
-                 (N'mon.DdlEvent'), (N'mon.usp_CollectDdlEvents'), (N'mon.usp_ShowDdlEvents'), (N'mon.usp_EnsureDdlCapture'), (N'mon.SelfHealLog'), (N'mon.usp_SelfHeal')) AS r(n);
+                 (N'mon.DdlEvent'), (N'mon.usp_CollectDdlEvents'), (N'mon.usp_ShowDdlEvents'), (N'mon.usp_EnsureDdlCapture'), (N'mon.SelfHealLog'), (N'mon.usp_SelfHeal'), (N'mon.usp_ShowConfigDrift')) AS r(n);
 
     /* 2. Every view in [mon] binds (cheap, no side effects) */
     DECLARE v CURSOR LOCAL FAST_FORWARD FOR
