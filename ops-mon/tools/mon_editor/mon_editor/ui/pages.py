@@ -924,7 +924,12 @@ class DdlPage(QWidget):
             self.m_sum.load(sets[1] if len(sets) > 1 else ResultSet([], []))
             _fit(self.t_sum, 240)
             mode = str(st.get("mode") or "AUTO")
-            if st.get("xe_running"):
+            msg = str(st.get("last_error_message") or "")
+            if not st.get("consecutive_failures") and msg.startswith("sources:"):
+                srcs = msg.split("|")[0].replace("sources:", "").strip().replace(" ", ", ")
+                txt, name = f"Sources: {srcs} · {st.get('last_24h') or 0} change(s) in 24 h", "ChipOk"
+                self.state.setToolTip(msg)
+            elif st.get("xe_running"):
                 txt, name = f"Capturing: Extended Events · {st.get('last_24h') or 0} change(s) in 24 h", "ChipOk"
             elif st.get("consecutive_failures"):
                 txt, name = f"Not capturing: {str(st.get('last_error_message') or '')[:90]}", "ChipCrit"
