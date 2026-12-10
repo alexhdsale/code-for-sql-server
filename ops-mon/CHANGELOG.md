@@ -2,6 +2,13 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## MON Editor 2.1.0 + OPS.mon 5.12.1 — 2026-12-10
+**OPS.mon 5.12.1** (installer, safe over 5.12.0 / 5.11.x):
+- **Backup retention gaps:** `GAPS` now means only a real **LOG chain break (LSN) after the newest FULL** — point-in-time restore is broken until the next FULL — and raises a **CRITICAL** RETENTION issue ("take a FULL backup"). Slow intervals (a late LOG or a missed FULL) and breaks that a later FULL closed are shown as history only (`Gaps (history)` column, small text in the daily report) and never alert. Copy-only log backups are ignored for the chain. Older snapshots are corrected on install.
+- **`mon.usp_ShowConfigDrift`:** every watched database property with its accepted baseline, current value, since when it drifted, and who last ran ALTER DATABASE (from DDL tracking).
+
+**MON Editor 2.1.0:** **Reports** tab — the real daily report / summary / tempdb check / pending alerts rendered now, plus live pages (Blocking now, Activity now, Open issues, Backup retention, Config drift, DDL changes, Server health) with auto-refresh (15 s – 5 min), Save HTML, Open in browser, Email it. **Config drift** tab — baseline vs now, who altered the database, *Accept selected* as the new baseline.
+
 ## MON Editor 2.0.0 + OPS.mon 5.12.0 — 2026-12-09
 **OPS.mon 5.12.0** (installer, safe over 5.11.x):
 - **DDL change tracking:** `mon.DdlEvent` — who created / altered / dropped what, where, when, from which host / application, with the statement. Source: Extended Events session `MON_DDL` (ring buffer, no files; tempdb, statistics and index maintenance excluded), or the default trace when XE is not allowed. Collected every engine cycle; `EXEC mon.usp_ShowDdlEvents @Hours, @Database, @Login`. Settings `ddl_capture` (AUTO / XE / TRACE / OFF), `ddl_ignore_index_maintenance`, `retention_ddl_days` (400).
