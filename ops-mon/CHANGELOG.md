@@ -2,6 +2,9 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## MON Editor 2.3.0 — 2026-12-10 (no SQL change)
+- **Emails tab → Recent / now:** pick a window (last 1 / 3 / 6 / 12 / 24 h) and send **What happened in the window** (only issue changes, blocking episodes, job failures, deadlocks, error log, CPU peak, failed logins and DDL changes of those hours - not the daily report's "since the last report" history), **Current activity** (live: blocking chains, running requests, open transactions > 1 min, tempdb, waits, CPU) or **both** in one mail. The subject carries the counts, e.g. `[MS-APP-PROD] Last 6 hours: 2 opened, 1 resolved, 1 blocking, 0 job failures`. Also on the Reports tab (Last 6 hours, Current activity) with auto-refresh.
+
 ## MON Editor 2.2.0 — 2026-12-10 (no SQL change)
 - **Stage / QA / Dev servers from AWS Secrets Manager:** *AWS accounts...* (and Find servers itself) reads every account your IAM Identity Center sign-in can open (the same list as the AWS access portal), adds one AWS profile per account to `~/.aws/config` (`<Role>-<AccountId>`, same sso-session, the role you already use when the account has it; a backup `config.mon-backup` is kept) and Find servers searches every ticked account for SQL Servers and their secrets. No `aws configure sso` per account, no password. Servers show their account: `AB-STG   [Stage]`.
 
