@@ -174,6 +174,7 @@ MON Editor **Emails tab**: test button for every mail and sample alerts (sent wi
 
 * **`EXEC OPS.mon.usp_Diagnose @IssueKey = N'<key>';`** — read-only, safe on production. Returns (1) the issue and its runbook (first step, steps, fix template with the database filled in) and (2…n) live data for that check: e.g. blocking chain + open transactions + recent episodes; log space + VLFs + oldest transaction; backup history + RDS task status; top CPU / I/O statements; tempdb consumers; failed job steps with messages; Database Mail event log.
 * Without an issue: `EXEC OPS.mon.usp_Diagnose @Check = 'LOGUSED', @Database = N'PSA';`
+* **Every issue in every mail (alert, digest, summary) carries a `▶ Diagnose + runbook` link** (5.13.1) and the SSMS command next to it. The link (`monedit://diagnose?server=…&key=…&db=…`) opens MON Editor, connects to that server (matched by server label / saved name) and runs the diagnosis in the Runbooks tab. MON Editor registers the link for the current Windows user on every start (no admin rights). Outlook may ask once to allow the link; web mail that strips custom links still shows the SSMS command. In MON Editor: double-click an issue = diagnose; *Copy diagnose command* puts the `EXEC` on the clipboard.
 * **`SELECT * FROM OPS.mon.Runbook;`** — one runbook per check. Fix templates are never executed automatically.
 * **MON Editor**: Issues tab → **Diagnose / runbook**, or the **Runbooks** tab (pick a check, Run diagnosis, results per result set, **Open fix in Deploy SQL**, Save / email the result).
 
