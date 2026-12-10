@@ -158,6 +158,42 @@ BEGIN
 END;
 GO
 
+/* [5.13.1] Per issue in every mail: a link that opens MON Editor on this server and runs the diagnosis
+   (monedit:// is registered by MON Editor for the current Windows user), plus the command to paste into SSMS. */
+CREATE OR ALTER FUNCTION mon.fn_UrlEncode(@v nvarchar(4000))
+RETURNS nvarchar(4000)
+AS
+BEGIN
+    IF @v IS NULL RETURN N'';
+    SET @v = REPLACE(@v, N'%', N'%25');
+    SET @v = REPLACE(@v, N' ', N'%20');
+    SET @v = REPLACE(@v, N'&', N'%26');
+    SET @v = REPLACE(@v, N'#', N'%23');
+    SET @v = REPLACE(@v, N'?', N'%3F');
+    SET @v = REPLACE(@v, N'+', N'%2B');
+    SET @v = REPLACE(@v, N'"', N'%22');
+    SET @v = REPLACE(@v, N'''', N'%27');
+    SET @v = REPLACE(@v, N'<', N'%3C');
+    SET @v = REPLACE(@v, N'>', N'%3E');
+    RETURN @v;
+END;
+GO
+
+CREATE OR ALTER FUNCTION mon.fn_DiagnoseHtml(@issue_key nvarchar(400), @database sysname)
+RETURNS nvarchar(max)
+AS
+BEGIN
+    IF @issue_key IS NULL RETURN N'';
+    DECLARE @server nvarchar(128) = ISNULL(mon.fn_Setting('server_label'), @@SERVERNAME);
+    RETURN CONCAT(CONVERT(nvarchar(max), N'<span style="font-size:11px;font-weight:400;color:#6B7280">'),
+        N'<a href="monedit://diagnose?server=', mon.fn_UrlEncode(@server), N'&amp;key=', mon.fn_UrlEncode(@issue_key),
+        CASE WHEN @database IS NOT NULL THEN CONCAT(N'&amp;db=', mon.fn_UrlEncode(@database)) END,
+        N'" style="color:#2563EB;font-weight:600;text-decoration:none">&#9654;&nbsp;Diagnose&nbsp;+&nbsp;runbook</a>',
+        N' &middot; SSMS: <code style="font-size:11px;background:#F3F4F6;padding:0 3px">EXEC OPS.mon.usp_Diagnose @IssueKey = N''',
+        mon.fn_HtmlEncode(REPLACE(@issue_key, N'''', N'''''')), N''';</code></span>');
+END;
+GO
+
 CREATE OR ALTER FUNCTION mon.fn_Nw(@html nvarchar(max))
 RETURNS nvarchar(max)
 AS

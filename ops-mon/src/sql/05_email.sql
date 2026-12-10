@@ -309,8 +309,7 @@ BEGIN
                                     mon.fn_Small(REPLACE(mon.fn_OneLine(i.detail, CASE WHEN @brief = 1 THEN 400 ELSE 1200 END), N' | ', N'<br>')),
                                     /* [5.13] what to do + where to get more data */
                                     CASE WHEN rb.first_step IS NOT NULL THEN CONCAT(N'<br>', mon.fn_Small(CONCAT(N'&#9654; Next step: ', mon.fn_HtmlEncode(rb.first_step)))) END,
-                                    N'<br>', mon.fn_Small(CONCAT(N'More info: <code>EXEC OPS.mon.usp_Diagnose @IssueKey = N''',
-                                                                 mon.fn_HtmlEncode(REPLACE(i.issue_key, N'''', N'''''')), N''';</code>'))), mon.fn_SevLevel(a.severity)),
+                                    N'<br>', mon.fn_DiagnoseHtml(i.issue_key, i.database_name)), mon.fn_SevLevel(a.severity)),
                    mon.fn_Td(mon.fn_HtmlEncode(ISNULL(i.database_name, N'-')), NULL),
                    mon.fn_Td(CONCAT(mon.fn_Nw(mon.fn_FmtLocal(i.first_seen_utc, @tz)), N'<br>',
                                     mon.fn_Small(CONCAT(N'open ', mon.fn_Duration(DATEDIFF(SECOND, i.first_seen_utc, @now))))), NULL),
@@ -353,7 +352,7 @@ BEGIN
             SELECT TOP (15) CONCAT(N'<tr>',
                    mon.fn_Td(mon.fn_Pill(i.severity, mon.fn_SevLevel(i.severity)), NULL),
                    mon.fn_Td(mon.fn_HtmlEncode(i.category), NULL),
-                   mon.fn_Td(mon.fn_HtmlEncode(i.title), NULL),
+                   mon.fn_Td(CONCAT(mon.fn_HtmlEncode(i.title), N'<br>', mon.fn_DiagnoseHtml(i.issue_key, i.database_name)), NULL),
                    mon.fn_Td(mon.fn_Duration(DATEDIFF(SECOND, i.first_seen_utc, @now)), NULL),
                    N'</tr>')
             FROM mon.Issue AS i

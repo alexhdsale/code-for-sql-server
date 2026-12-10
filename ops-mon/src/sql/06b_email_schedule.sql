@@ -257,7 +257,7 @@ BEGIN
         N'<td style="padding:6px 6px;vertical-align:top;white-space:nowrap">', mon.fn_Pill(i.severity, mon.fn_SevLevel(i.severity)), N'</td>',
         N'<td style="padding:6px 6px;vertical-align:top;font-size:12px"><b>', mon.fn_HtmlEncode(i.title), N'</b>',
         CASE WHEN i.detail IS NOT NULL THEN CONCAT(N'<br><span style="color:#6B7280">', mon.fn_OneLine(i.detail, 220), N'</span>') END,
-        N'<br><span style="color:#9CA3AF;font-size:11px">key: ', mon.fn_HtmlEncode(i.issue_key), N'</span></td>',
+        N'<br>', mon.fn_DiagnoseHtml(i.issue_key, i.database_name), N'</td>',
         N'<td style="padding:6px 6px;vertical-align:top;font-size:12px;white-space:nowrap">', mon.fn_Duration(DATEDIFF(SECOND, i.first_seen_utc, @now)), N'</td>',
         N'<td style="padding:6px 6px;vertical-align:top;font-size:11px">',
         CASE WHEN i.is_muted = 1 THEN mon.fn_Pill(N'MUTED', 'MUTE')
