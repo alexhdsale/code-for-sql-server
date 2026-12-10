@@ -46,10 +46,21 @@ Setup:
 
 Server profiles are saved in `%APPDATA%\MON\mon_editor.json`. That file contains no passwords.
 
+## All servers, no passwords (1.2)
+
+- **Find servers** (top bar; or *Profiles… → Find all servers in AWS*) lists every SQL Server RDS instance in your AWS account and finds each one's login secret in Secrets Manager. It then adds them to the **Server** list.
+  - Matching order: the RDS-managed master secret first, then a secret whose name or description contains the instance name (CDK style: `rds-inv-ms-mssql-prod` ↔ `/prod/cf-secretrds-rds-inv-ms-mssql-dbsecret`), then the secret's `host` / `dbInstanceIdentifier`.
+  - Servers with OPS.mon installed are named after their `server_label` (e.g. `AB-PROD`); the others are named after the RDS instance.
+  - Your own profiles keep their names and settings, and nothing is ever deleted.
+- **Automatic at start-up:** MON Editor searches the AWS accounts it already knows (the AWS profile / region of your Secrets Manager profiles) and adds new servers on its own. The start-up search never opens a browser.
+- **Expired AWS sign-in:** when the SSO session has expired, *Connect* / *Find servers* run `aws sso login --profile <profile>` for you. The browser opens the AWS access portal; if you are already signed in to the company login, one click on **Allow** is enough. No password is typed into MON Editor, ever. The CLI's refresh token keeps the session alive in between, so this happens at most once per SSO session (the IAM Identity Center session length, set by the AWS admin, typically 8–12 h).
+- **Another AWS account** (e.g. Stage): run `aws configure sso` once more for that account / role, create one profile for a server there (or press Find servers and pick that AWS profile), and its servers are found from then on.
+- **Permissions:** `rds:DescribeDBInstances`, `secretsmanager:ListSecrets`, `secretsmanager:GetSecretValue` (+ `kms:Decrypt` on the secrets' keys). Without `rds:DescribeDBInstances` the search falls back to Secrets Manager only (secrets whose value is a SQL Server login). Secret values are read only to match them and are never stored; only the secret NAME goes into the profile.
+
 ## Tests (no SQL Server and no AWS account needed)
 
 ```
 pip install -r requirements.txt pytest "moto[secretsmanager]"
-python -m pytest tests            # 25 tests: secrets (moto), connection string, change set / SQL, apply + conflict, parallel loads on one connection, GUI pages (offscreen)
+python -m pytest tests            # 33 tests: secrets (moto), server discovery (moto RDS + Secrets Manager), automatic SSO sign-in, connection string, change set / SQL, apply + conflict, parallel loads on one connection, GUI pages (offscreen)
 MON_SHOTS=docs_shots python -m pytest tests/test_gui.py   # also writes screenshots
 ```
