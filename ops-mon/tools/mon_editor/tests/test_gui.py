@@ -175,3 +175,26 @@ def test_connect_flow_reads_secret_then_reports_missing_driver(qapp, monkeypatch
         pump(qapp, 1.5)
         assert "ODBC driver" in d.status.text() and d.result_repo is None
         d.close()
+
+
+def test_find_servers_adds_all_prod_servers_without_prompts(qapp, monkeypatch):
+    """[1.2] Find servers (silent start-up run): new servers appear in the Server list, the user's profile stays."""
+    from mon_editor.aws_secrets import DiscoveredServer as D
+    seen = {}
+
+    def fake_discover_all(sources, secrets, skip_labels=None):
+        seen["sources"], seen["auto_login"] = sources, secrets.auto_sso_login
+        return {"servers": [D("rds-inv-ms-mssql-prod", "ms.rds.amazonaws.com", 1433, "prod/sql/opsmon", "", "us-east-1"),
+                            D("rds-ab-mssql-prod", "ab.rds.amazonaws.com", 1433, "/prod/ab", "", "us-east-1"),
+                            D("rds-cs-mssql-prod", "cs.rds.amazonaws.com", 1433, "/prod/cs", "", "us-east-1")],
+                "labels": {"rds-ab-mssql-prod": "AB-PROD"}, "errors": []}
+
+    monkeypatch.setattr(appmod, "discover_all", fake_discover_all)
+    w = make_window(qapp)
+    w.find_servers(silent=True)
+    pump(qapp, 0.6)
+    items = [w.c_server.itemText(i) for i in range(w.c_server.count())]
+    assert items == ["AB-PROD", "MS-APP-PROD", "RDS-CS-MSSQL-PROD"]
+    assert seen["auto_login"] is False                  # start-up search never opens a browser
+    assert "2 new" in w.status_text.text()
+    w.close()
