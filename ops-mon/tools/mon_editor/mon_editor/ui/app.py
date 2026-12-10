@@ -26,16 +26,16 @@ from ..discovery import discover_all
 from ..db import DB_BIT_COLUMNS, EDITABLE, ChangeSet, Connector, MonRepository, ResultSet, to_text
 from .connect_dialog import ConnectDialog
 from .models import EditableModel, FilterProxy, PillDelegate, ResultModel, run_task
-from .pages import DdlPage, DeployPage, DoctorPage, EmailTools, HelpPage, SecretDialog
+from .pages import DdlPage, DeployPage, DoctorPage, DriftPage, EmailTools, HelpPage, ReportsPage, SecretDialog
 from ..db import DbError
 from ..features import IMPORTANT_SETTINGS
 from .theme import palette, stylesheet
 
 # tab order = the PowerShell editor, then the two new pages
 TABS = ["Databases", "Server checks", "Settings", "Backup retention", "Ola CommandLog", "Emails", "Change log",
-        "Issues", "Overview", "DDL changes", "Deploy SQL", "Doctor", "Help"]
+        "Issues", "Overview", "Reports", "Config drift", "DDL changes", "Deploy SQL", "Doctor", "Help"]
 NEEDS_MON = {"Databases", "Server checks", "Settings", "Backup retention", "Ola CommandLog", "Emails", "Change log",
-             "Issues", "Overview", "DDL changes"}
+             "Issues", "Overview", "DDL changes", "Config drift"}
 MON_MISSING = ("Invalid object name 'mon.", "mon.fn_Setting", "Cannot find either column \"mon\"")
 
 DB_HEADERS = {"database_name": "Database", "recovery_model": "Recovery", "state": "State",
@@ -298,6 +298,10 @@ class MainWindow(QMainWindow):
         self._build_changelog()
         self._build_issues()
         self._build_overview()
+        self.p_reports = ReportsPage(self)
+        self._tab("Reports", self.p_reports)
+        self.p_drift = DriftPage(self)
+        self._tab("Config drift", self.p_drift)
         self.p_ddl = DdlPage(self)
         self._tab("DDL changes", self.p_ddl)
         self.p_deploy = DeployPage(self)
@@ -541,7 +545,7 @@ class MainWindow(QMainWindow):
         for m in (self.m_db, self.m_srv, self.m_set, self.m_issues):
             m.set_palette(self.p)
         if hasattr(self, "p_doctor"):
-            for m in (self.p_doctor.m, self.p_doctor.m_log, self.p_ddl.m, self.p_ddl.m_sum, self.p_deploy.m_res):
+            for m in (self.p_doctor.m, self.p_doctor.m_log, self.p_ddl.m, self.p_ddl.m_sum, self.p_deploy.m_res, self.p_drift.m):
                 m.set_palette(self.p)
         for g in self._grids():
             g.model.set_palette(self.p)
@@ -917,6 +921,14 @@ class MainWindow(QMainWindow):
             return
         if tab in ("Deploy SQL", "Help"):
             return
+        if tab == "Reports":
+            if force and self.p_reports.key:
+                self.p_reports.show_report(self.p_reports.key)
+            return
+        if tab == "Config drift":
+            self.p_drift.load()
+            self.loaded.add(tab)
+            return
         if tab == "Doctor":
             self.p_doctor.run(fix=False)
             self.loaded.add(tab)
@@ -1045,8 +1057,8 @@ class MainWindow(QMainWindow):
                 self.px_set.setFilterFixedString(text)
             return
         targets = {"Databases": [self.px_db], "Server checks": [self.px_srv], "Issues": [self.px_issues],
-                   "DDL changes": self.p_ddl.proxies, "Doctor": [self.p_doctor.px]}.get(tab)
-        if tab in ("Deploy SQL", "Help"):
+                   "DDL changes": self.p_ddl.proxies, "Doctor": [self.p_doctor.px], "Config drift": [self.p_drift.px]}.get(tab)
+        if tab in ("Deploy SQL", "Help", "Reports"):
             return
         if targets is None:
             targets = [g.proxy for g in self._grids() if self.tabs.currentWidget().isAncestorOf(g)]

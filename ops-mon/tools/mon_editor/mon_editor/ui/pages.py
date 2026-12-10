@@ -1074,3 +1074,199 @@ class SecretDialog(QDialog):
     def _reconnect(self) -> None:
         self.accept()
         self.win.reconnect()
+
+
+# ==============================================================================================
+#  [2.1] Reports: real mails + live pages, auto-refresh, save / open / email
+# ==============================================================================================
+class ReportsPage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        from ..reports import REPORTS
+        self.win = win
+        self.key = ""
+        self.title = ""
+        self.html = ""
+        v = QVBoxLayout(self)
+        v.setContentsMargins(6, 6, 6, 6)
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        self.buttons = {}
+        for i, r in enumerate(REPORTS):
+            b = QPushButton(r.label)
+            b.setToolTip(r.tip)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, k=r.key: self.show_report(k))
+            grid.addWidget(b, i // 6, i % 6)
+            self.buttons[r.key] = b
+        v.addLayout(grid)
+        row = QHBoxLayout()
+        self.b_refresh = QPushButton("Refresh")
+        self.b_refresh.clicked.connect(lambda: self.show_report(self.key) if self.key else None)
+        row.addWidget(self.b_refresh)
+        row.addWidget(QLabel("Auto-refresh"))
+        self.c_auto = QComboBox()
+        for text, secs in (("off", 0), ("every 15 s", 15), ("every 30 s", 30), ("every 60 s", 60), ("every 5 min", 300)):
+            self.c_auto.addItem(text, secs)
+        self.c_auto.currentIndexChanged.connect(self._auto_changed)
+        row.addWidget(self.c_auto)
+        row.addStretch(1)
+        self.stamp = QLabel("Pick a report.")
+        self.stamp.setObjectName("Muted")
+        row.addWidget(self.stamp)
+        for text, fn in (("Save HTML ...", self.save), ("Open in browser", self.open_browser), ("Email it ...", self.email)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        v.addLayout(row)
+        self.view = QTextBrowser()
+        self.view.setOpenExternalLinks(True)
+        v.addWidget(self.view, 1)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(lambda: self.show_report(self.key, quiet=True) if self.key and self.isVisible() else None)
+        self._busy = False
+
+    def _auto_changed(self) -> None:
+        secs = self.c_auto.currentData()
+        self.timer.stop()
+        if secs:
+            self.timer.start(secs * 1000)
+
+    def _label(self) -> str:
+        return str(self.win.summary.get("server_label") or (self.win.profile.name if self.win.profile else ""))
+
+    def show_report(self, key: str, quiet: bool = False) -> None:
+        from ..reports import build_report
+        for k, b in self.buttons.items():
+            b.setChecked(k == key)
+        repo = self.win.repo
+        if repo is None or self._busy:
+            return
+        if self.win.summary.get("not_installed"):
+            self.view.setHtml("<p>OPS.mon is not installed on this server - Doctor &gt; Install / upgrade OPS.mon.</p>")
+            return
+        self.key, self._busy = key, True
+        if not quiet:
+            self.stamp.setText("Building ...")
+        label = self._label()
+
+        def done(res):
+            self._busy = False
+            self.title, self.html = res
+            pos = self.view.verticalScrollBar().value()
+            self.view.setHtml(self.html)
+            if quiet:
+                self.view.verticalScrollBar().setValue(pos)
+            self.stamp.setText(f"{self.title} · {dt.datetime.now():%H:%M:%S}")
+
+        def fail(e):
+            self._busy = False
+            self.stamp.setText("Failed.")
+            if not quiet:
+                self.view.setHtml(f"<p style='color:#dc2626'>{e}</p>")
+
+        self.win._tasks.append(run_task(lambda: build_report(repo, key, label), done, fail))
+
+    def save(self) -> None:
+        if not self.html:
+            return
+        name = f"{self._label()}_{self.key}_{dt.datetime.now():%Y%m%d_%H%M}.html".replace(" ", "_")
+        fn, _ = QFileDialog.getSaveFileName(self, "Save report", name, "HTML (*.html)")
+        if fn:
+            Path(fn).write_text(self.html, encoding="utf-8")
+            self.win.set_status(f"Saved {fn}")
+
+    def open_browser(self) -> None:
+        if not self.html:
+            return
+        import tempfile
+        import webbrowser
+        f = Path(tempfile.gettempdir()) / f"mon_report_{self.key}.html"
+        f.write_text(self.html, encoding="utf-8")
+        webbrowser.open(f.as_uri())
+
+    def email(self) -> None:
+        if not self.html:
+            return
+        to = self.win._setting_effective("report_recipients") or ""
+        dlg = PreviewDialog(f"[{self._label()}] {self.title}", self.html, str(to), self)
+        if dlg.exec() == QDialog.Accepted:
+            self.win.email_tools.send(dlg.e_subj.text().replace("[TEST] ", ""), self.html, dlg.e_to.text())
+
+
+# ==============================================================================================
+#  [2.1] Config drift: baseline vs current, accept intended changes
+# ==============================================================================================
+class DriftPage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        v = QVBoxLayout(self)
+        v.setContentsMargins(6, 6, 6, 6)
+        info = QLabel("<b>Config drift</b> = a watched database setting (recovery model, compatibility level, owner, page "
+                      "verify, auto close / shrink, read only, RCSI, snapshot isolation, user access) is no longer what was "
+                      "accepted as its baseline. The first value seen is accepted automatically. Intended change: select the "
+                      "rows and <b>Accept</b> - the current values become the new baseline and the DRIFT issues close. "
+                      "Unintended: revert it; <i>Last ALTER by</i> shows who changed the database (DDL tracking).")
+        info.setWordWrap(True)
+        info.setObjectName("Muted")
+        v.addWidget(info)
+        row = QHBoxLayout()
+        self.k_only = QCheckBox("Only drift")
+        self.k_only.setChecked(True)
+        self.k_only.toggled.connect(self.load)
+        row.addWidget(self.k_only)
+        b_acc = QPushButton("Accept selected database(s) as baseline")
+        b_acc.setObjectName("Primary")
+        b_acc.clicked.connect(self.accept_selected)
+        row.addWidget(b_acc)
+        row.addStretch(1)
+        self.count = QLabel("")
+        self.count.setObjectName("Chip")
+        row.addWidget(self.count)
+        v.addLayout(row)
+        self.m = ResultModel(win.p, {"database_name": "Database", "property_name": "Property", "baseline_value": "Baseline",
+                                     "current_value": "Now", "status": "Status", "baseline_accepted": "Baseline accepted",
+                                     "accepted_by": "Accepted by", "drift_seen": "Drift seen", "last_alter_by": "Last ALTER by",
+                                     "last_alter_at": "Last ALTER at", "last_alter_statement": "Statement"})
+        self.t, self.px = _table(self.m)
+        v.addWidget(self.t, 1)
+
+    def load(self) -> None:
+        repo = self.win.repo
+        if repo is None:
+            return
+
+        def done(rs):
+            self.m.load(rs)
+            _fit(self.t, 360)
+            n = sum(1 for r in rs.dicts() if r.get("status") == "DRIFT")
+            self.count.setText(f"{n} drifted" if n else "no drift")
+            self.win.tabs.setTabText(self.win.tabs.indexOf(self), f"Config drift ({n})" if n else "Config drift")
+
+        def fail(e):
+            if "usp_ShowConfigDrift" in e:
+                self.count.setText("Needs OPS.mon 5.12.1 - Doctor > Install / upgrade")
+            else:
+                QMessageBox.warning(self, "MON - config drift", e)
+
+        only = self.k_only.isChecked()
+        self.win._tasks.append(run_task(lambda: repo.config_drift(only), done, fail))
+
+    def accept_selected(self) -> None:
+        rows = self.t.selectionModel().selectedRows()
+        dbs = sorted({str(self.m.row_dict(self.px.mapToSource(r).row()).get("database_name")) for r in rows})
+        if not dbs:
+            QMessageBox.information(self, APP_NAME, "Select the drifted rows of the database(s) to accept.")
+            return
+        if QMessageBox.question(self, APP_NAME, "Accept the CURRENT settings as the new baseline for:\n  " + "\n  ".join(dbs)
+                                + "\n\nTheir DRIFT issues close at the next engine cycle.") != QMessageBox.Yes:
+            return
+        repo = self.win.repo
+
+        def work():
+            for d in dbs:
+                repo.accept_baseline(d)
+
+        self.win._tasks.append(run_task(work, lambda _: (self.win.set_status(f"Baseline accepted for {', '.join(dbs)}."), self.load()),
+                                        lambda e: QMessageBox.warning(self, APP_NAME, e)))
