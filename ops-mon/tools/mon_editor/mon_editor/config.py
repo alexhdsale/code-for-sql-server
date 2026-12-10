@@ -58,6 +58,7 @@ class AppConfig:
     theme: str = "light"                # light (as the PowerShell editor) | dark
     window_geometry: str = ""
     auto_discover: bool = True          # [1.2] look for new SQL Servers in the known AWS accounts at start-up
+    auto_fix: bool = True               # [2.0] Doctor repairs stopped jobs / engine / DDL capture / mail on connect
 
     def aws_sources(self) -> list[tuple[str, str]]:
         """[1.2] Distinct (AWS profile, region) pairs of the Secrets Manager profiles = accounts to search."""
@@ -103,6 +104,7 @@ def load_config(path: Path | None = None) -> AppConfig:
         theme=raw.get("theme") if raw.get("theme") in ("dark", "light") else "light",
         window_geometry=str(raw.get("window_geometry", "")),
         auto_discover=bool(raw.get("auto_discover", True)),
+        auto_fix=bool(raw.get("auto_fix", True)),
     )
     return cfg
 
@@ -116,6 +118,7 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> None:
         "theme": cfg.theme,
         "window_geometry": cfg.window_geometry,
         "auto_discover": cfg.auto_discover,
+        "auto_fix": cfg.auto_fix,
     }
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")

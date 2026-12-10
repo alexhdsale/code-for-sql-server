@@ -218,6 +218,31 @@ class SecretProvider:
         self._cache[key] = (time.monotonic(), creds)
         return creds
 
+    def describe(self, secret_id: str, region: str, profile: str = "") -> dict:
+        """[2.0] Metadata of a secret (never its value): rotation, last changed / accessed, KMS key, ARN."""
+        secret_id = (secret_id or "").strip()
+        if not secret_id:
+            raise SecretError("Enter the secret name or ARN.")
+
+        def read():
+            session = self._session_factory(profile, region)
+            try:
+                client = session.client("secretsmanager", region_name=region or None)
+                return client.describe_secret(SecretId=secret_id)
+            except SecretError:
+                raise
+            except Exception as exc:
+                raise _friendly(exc, secret_id, profile) from None
+
+        r = self._with_sso_retry(read, profile)
+        keep = ("Name", "ARN", "Description", "KmsKeyId", "RotationEnabled", "RotationLambdaARN", "LastRotatedDate",
+                "LastChangedDate", "LastAccessedDate", "NextRotationDate", "CreatedDate", "OwningService", "PrimaryRegion")
+        out = {k: r.get(k) for k in keep if r.get(k) not in (None, "")}
+        rules = r.get("RotationRules") or {}
+        if rules:
+            out["RotationRules"] = ", ".join(f"{k}={v}" for k, v in rules.items())
+        return out
+
     def invalidate(self, secret_id: str | None = None) -> None:
         if secret_id is None:
             self._cache.clear()

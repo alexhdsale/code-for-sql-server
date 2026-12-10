@@ -539,6 +539,156 @@ class MonRepository:
         return updated, closed
 
 
+    # -- [2.0] probe / doctor --------------------------------------------------------------------
+    def probe(self) -> dict:
+        """What is on this server - works without OPS.mon (and even without the OPS database)."""
+        r = self.one(SQL_PROBE).first() or {}
+        r["installed"] = bool(r.get("has_release") and r.get("has_setting"))
+        if r.get("has_release"):
+            last = self.one("SET NOCOUNT ON; SELECT TOP (1) version, status FROM mon.ReleaseHistory ORDER BY release_id DESC;").first() or {}
+            ok = self.one("SET NOCOUNT ON; SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' "
+                          "ORDER BY release_id DESC;").first() or {}
+            r["last_version"], r["last_status"] = last.get("version"), last.get("status")
+            r["mon_version"] = ok.get("version")
+        return r
+
+    def self_heal(self, fix: bool) -> ResultSet:
+        return self.one("SET NOCOUNT ON; EXEC mon.usp_SelfHeal @Fix = ?;", [1 if fix else 0])
+
+    def self_test(self) -> ResultSet:
+        sets = self.run("SET NOCOUNT ON; EXEC mon.usp_SelfTest;", timeout=300)
+        return sets[-1] if sets else ResultSet([], [])
+
+    def self_heal_log(self) -> ResultSet:
+        return self.one("SET NOCOUNT ON; DECLARE @tz nvarchar(100) = ISNULL(mon.fn_Setting('display_time_zone'), N'Eastern Standard Time'); "
+                        "SELECT TOP (200) CONVERT(varchar(19), mon.fn_UtcToLocal(action_utc, @tz), 120) AS [when], check_name, action, "
+                        "succeeded, detail, done_by FROM mon.SelfHealLog ORDER BY self_heal_id DESC;")
+
+    def resume_engine(self) -> None:
+        self.run("SET NOCOUNT ON; UPDATE mon.Setting SET setting_value = N'1', modified_utc = SYSUTCDATETIME(), "
+                 "modified_by = ORIGINAL_LOGIN() WHERE setting_name = 'engine_enabled'; "
+                 "BEGIN TRY EXEC msdb.dbo.sp_update_job @job_name = N'MON - Engine', @enabled = 1; END TRY BEGIN CATCH END CATCH; "
+                 "BEGIN TRY EXEC msdb.dbo.sp_start_job @job_name = N'MON - Engine'; END TRY BEGIN CATCH END CATCH;")
+
+    def set_settings(self, values: dict[str, str]) -> int:
+        """Direct update of existing settings (audited by the mon.Setting trigger)."""
+        n = 0
+        with self._lock:
+            for name, value in values.items():
+                sets = self._run("SET NOCOUNT ON; UPDATE mon.Setting SET setting_value = ?, modified_utc = SYSUTCDATETIME(), "
+                                 "modified_by = ORIGINAL_LOGIN() WHERE setting_name = ?; SELECT @@ROWCOUNT AS n;",
+                                 [value, name], 60)
+                n += int(sets[-1].rows[0][0]) if sets and sets[-1].rows else 0
+        return n
+
+    # -- [2.0] DDL changes -----------------------------------------------------------------------
+    def ddl_events(self, hours: int = 168, database: str = "", login: str = "") -> list[ResultSet]:
+        return self.run("SET NOCOUNT ON; EXEC mon.usp_ShowDdlEvents @Hours = ?, @Database = ?, @Login = ?;",
+                        [int(hours), database or None, (login.replace("*", "%") if login else None)], timeout=300)
+
+    def ddl_status(self) -> dict:
+        return self.one(SQL_DDL_STATUS).first() or {}
+
+    # -- [2.0] email -----------------------------------------------------------------------------
+    def email_preview(self, sql: str) -> list[ResultSet]:
+        return self.run(sql, timeout=300)
+
+    def send_mail(self, subject: str, html_body: str, recipients: str) -> dict:
+        sets = self.run(SQL_SEND_MAIL, [recipients, subject[:255], html_body], timeout=120)
+        return sets[-1].first() if sets else {}
+
+    def mail_item(self, mailitem_id: int) -> dict:
+        sets = self.run(SQL_MAIL_ITEM, [int(mailitem_id), int(mailitem_id)])
+        return sets[0].first() if sets and sets[0].rows else {}
+
+    def mail_profiles(self) -> ResultSet:
+        try:
+            return self.one(SQL_MAIL_ACCOUNTS)
+        except DbError:
+            return self.one("SET NOCOUNT ON; EXEC msdb.dbo.sysmail_help_principalprofile_sp;")
+
+    def mail_xps(self) -> int | None:
+        r = self.one("SET NOCOUNT ON; SELECT CONVERT(int, value_in_use) AS v FROM sys.configurations WHERE name = 'Database Mail XPs';").first()
+        return None if not r else r.get("v")
+
+    def create_mail_profile(self, profile: str, email: str, display: str, replyto: str, server: str, port: int,
+                            ssl: bool, username: str, password: str) -> None:
+        self.run(SQL_CREATE_MAIL, [profile, email, display, replyto or None, server, int(port), 1 if ssl else 0,
+                                   username or None, password or None, profile, profile, profile, profile, profile])
+
+
+SQL_PROBE = r"""
+SET NOCOUNT ON;
+SELECT DB_NAME() AS database_name, @@SERVERNAME AS server_name, ORIGINAL_LOGIN() AS login_name,
+       CASE WHEN DB_ID(N'OPS') IS NULL THEN 0 ELSE 1 END AS has_ops_db,
+       CASE WHEN OBJECT_ID(N'mon.ReleaseHistory', N'U') IS NULL THEN 0 ELSE 1 END AS has_release,
+       CASE WHEN OBJECT_ID(N'mon.fn_Setting') IS NULL THEN 0 ELSE 1 END AS has_setting,
+       CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')) AS sql_version,
+       CONVERT(nvarchar(128), SERVERPROPERTY('Edition')) AS sql_edition,
+       SYSUTCDATETIME() AS now_utc;
+"""
+
+SQL_DDL_STATUS = r"""
+SET NOCOUNT ON;
+SELECT (SELECT setting_value FROM mon.Setting WHERE setting_name = 'ddl_capture') AS mode,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.dm_xe_sessions WHERE name = N'MON_DDL') THEN 1 ELSE 0 END AS xe_running,
+       c.last_success_utc, c.consecutive_failures, c.last_error_message,
+       (SELECT COUNT(*) FROM mon.DdlEvent WHERE event_utc >= DATEADD(DAY, -1, SYSUTCDATETIME())) AS last_24h,
+       (SELECT TOP (1) source FROM mon.DdlEvent ORDER BY ddl_event_id DESC) AS source
+FROM (SELECT 1 AS x) AS one
+LEFT JOIN mon.ComponentStatus AS c ON c.component_name = 'DDL_CAPTURE';
+"""
+
+SQL_SEND_MAIL = r"""
+SET NOCOUNT ON;
+DECLARE @id int, @p sysname = mon.fn_Setting('mail_profile'), @r nvarchar(max) = ?, @s nvarchar(255) = ?, @b nvarchar(max) = ?;
+EXEC msdb.dbo.sp_send_dbmail @profile_name = @p, @recipients = @r, @subject = @s, @body = @b, @body_format = 'HTML',
+     @mailitem_id = @id OUTPUT;
+SELECT @id AS mailitem_id, @p AS profile_name;
+"""
+
+SQL_MAIL_ITEM = r"""
+SET NOCOUNT ON;
+SELECT i.mailitem_id, i.sent_status, i.sent_date, i.recipients,
+       (SELECT TOP (1) l.description FROM msdb.dbo.sysmail_event_log AS l WHERE l.mailitem_id = ? ORDER BY l.log_id DESC) AS last_log
+FROM msdb.dbo.sysmail_allitems AS i WHERE i.mailitem_id = ?;
+"""
+
+SQL_MAIL_ACCOUNTS = r"""
+SET NOCOUNT ON;
+SELECT p.name AS profile_name, a.name AS account_name, a.email_address, a.display_name, a.replyto_address,
+       s.servername, s.port, s.enable_ssl, s.username
+FROM msdb.dbo.sysmail_profile AS p
+LEFT JOIN msdb.dbo.sysmail_profileaccount AS pa ON pa.profile_id = p.profile_id
+LEFT JOIN msdb.dbo.sysmail_account AS a ON a.account_id = pa.account_id
+LEFT JOIN msdb.dbo.sysmail_server AS s ON s.account_id = a.account_id
+ORDER BY p.name, pa.sequence_number;
+"""
+
+SQL_CREATE_MAIL = r"""
+SET NOCOUNT ON;
+DECLARE @profile sysname = ?, @email nvarchar(128) = ?, @display nvarchar(128) = ?, @reply nvarchar(128) = ?,
+        @server sysname = ?, @port int = ?, @ssl bit = ?, @user nvarchar(128) = ?, @pwd nvarchar(128) = ?;
+IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysmail_account WHERE name = @profile)
+    EXEC msdb.dbo.sysmail_add_account_sp @account_name = @profile, @email_address = @email, @display_name = @display,
+         @replyto_address = @reply, @mailserver_name = @server, @port = @port, @enable_ssl = @ssl,
+         @username = @user, @password = @pwd;
+IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysmail_profile WHERE name = ?)
+    EXEC msdb.dbo.sysmail_add_profile_sp @profile_name = @profile;
+IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysmail_profileaccount AS pa
+               JOIN msdb.dbo.sysmail_profile AS p ON p.profile_id = pa.profile_id
+               JOIN msdb.dbo.sysmail_account AS a ON a.account_id = pa.account_id
+               WHERE p.name = ? AND a.name = ?)
+    EXEC msdb.dbo.sysmail_add_profileaccount_sp @profile_name = @profile, @account_name = @profile, @sequence_number = 1;
+IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysmail_principalprofile AS pp JOIN msdb.dbo.sysmail_profile AS p ON p.profile_id = pp.profile_id
+               WHERE p.name = ? AND pp.principal_sid = 0x00)
+    EXEC msdb.dbo.sysmail_add_principalprofile_sp @profile_name = @profile, @principal_name = N'public', @is_default = 0;
+IF OBJECT_ID(N'mon.Setting', N'U') IS NOT NULL
+    UPDATE mon.Setting SET setting_value = ?, modified_utc = SYSUTCDATETIME(), modified_by = ORIGINAL_LOGIN()
+    WHERE setting_name = 'mail_profile';
+"""
+
+
 class ConflictError(DbError):
     def __init__(self, rows: list[str]):
         self.rows = rows
