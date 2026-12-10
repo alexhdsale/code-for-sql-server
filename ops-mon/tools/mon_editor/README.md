@@ -1,6 +1,6 @@
 # MON Editor (Python)
 
-Desktop console for OPS.mon 5.9+, **laid out like the PowerShell MON Check Editor** (`tools/MON-CheckEditor.ps1`, still works):
+Desktop console for OPS.mon 5.9+ (2.0: install, self-fix, test emails, DDL audit, SQL deploy - see below), **laid out like the PowerShell MON Check Editor** (`tools/MON-CheckEditor.ps1`, still works):
 
 - **Connection bar**: Server (saved profile or endpoint) · Login (AWS Secrets Manager secret / SQL login + password / Windows) · Trust server certificate · **Connect** · *Profiles...* (port, database, AWS profile / region, ODBC driver).
 - **Action bar**: Filter · **Check selected** · **Uncheck selected** · Discard changes · Refresh (F5) · **APPLY (n)** (Ctrl+S).
@@ -57,10 +57,28 @@ Server profiles are saved in `%APPDATA%\MON\mon_editor.json`. That file contains
 - **Another AWS account** (e.g. Stage): run `aws configure sso` once more for that account / role, create one profile for a server there (or press Find servers and pick that AWS profile), and its servers are found from then on.
 - **Permissions:** `rds:DescribeDBInstances`, `secretsmanager:ListSecrets`, `secretsmanager:GetSecretValue` (+ `kms:Decrypt` on the secrets' keys). Without `rds:DescribeDBInstances` the search falls back to Secrets Manager only (secrets whose value is a SQL Server login). Secret values are read only to match them and are never stored; only the secret NAME goes into the profile.
 
+## MON Editor 2.0 - one exe for everything
+
+The exe is the only tool you need: it installs OPS.mon, fixes it, deploys SQL, tests the emails and reads the secrets.
+
+| Where | What |
+|---|---|
+| **Emails** tab → *Test emails* | One button per email: **Daily report (full)**, **Daily summary**, **tempdb check**, **Pending alerts** (the real OPS.mon mails rendered with `@PreviewOnly = 1`), **Sample: blocking / backup overdue / job failed / I/O pressure / disk space / resolved** (format tests) and **Delivery test**. *Preview first* shows the mail; *Send test* mails it with `[TEST]` in the subject to the address in *To* (empty = the list the real mail goes to). The status line follows the mail in `msdb` until it is **SENT** or **FAILED** (with the SMTP error). |
+| Emails → **Recipients...** | Alerts / Daily report / Summary / tempdb lists, validated, saved at once (audited in the Change log). |
+| Emails → **Mail setup...** | Database Mail profiles on the server; *Use selected profile*; or create the account + profile (copy the SMTP settings from another server, type only the SMTP password). Warns when `database mail xps` is off (RDS parameter group). |
+| **Doctor** tab | Runs on every connect. Checks the two jobs, engine heartbeat, last install, DDL capture, Database Mail, failing collectors, version vs the installer in the exe. **Fix all** (and *Fix automatically on connect*) enables disabled MON jobs, starts a stopped engine, restarts DDL capture and Database Mail. **Install / upgrade OPS.mon** runs the installer built into the exe (asks only for the label of a new server). **Resume engine**, **Run self-test**. A server without OPS.mon (or without the OPS database) still connects and opens the Doctor. |
+| **DDL changes** tab | Who created / altered / dropped what, in which database, when, from which host and application, with the statement. Filters: period, database, login (`*` wildcard). Needs OPS.mon 5.12. |
+| **Deploy SQL** tab | Script editor (open / save .sql, or *Load OPS.mon installer*), tick one or many servers, **Deploy (F9)**: GO batches like SSMS, PRINT / error messages and the last result set per server, *Stop at first error*. A local log is kept in `%APPDATA%\MON\deploy-log.txt`. |
+| **Settings** → Category **★ Important** | The ~25 settings people change most. |
+| **Secret...** (top bar) | Re-reads the server's secret from AWS now (after a rotation / expiry), shows login, host, rotation, last changed / accessed dates, KMS key; *Copy password* (clipboard cleared after 30 s) for SSMS; *Reconnect with it*; *Use another secret*. |
+| **Help** tab (F1) | Every check: what it measures, why it matters, what to do, which setting tunes it; counters (log used %, log_reuse_wait, VLF, I/O latency, version store ...), email types, and the live settings of the connected server. |
+
+On start the editor reconnects to the last server (AWS secret / Windows logins) and the Doctor repairs what it can.
+
 ## Tests (no SQL Server and no AWS account needed)
 
 ```
 pip install -r requirements.txt pytest "moto[secretsmanager]"
-python -m pytest tests            # 33 tests: secrets (moto), server discovery (moto RDS + Secrets Manager), automatic SSO sign-in, connection string, change set / SQL, apply + conflict, parallel loads on one connection, GUI pages (offscreen)
+python -m pytest tests            # 41 tests: script runner / GO split, bundled installer, test emails, Doctor, Deploy, DDL page, secrets (moto), server discovery (moto RDS + Secrets Manager), automatic SSO sign-in, connection string, change set / SQL, apply + conflict, parallel loads on one connection, GUI pages (offscreen)
 MON_SHOTS=docs_shots python -m pytest tests/test_gui.py   # also writes screenshots
 ```
