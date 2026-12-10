@@ -483,12 +483,67 @@ class EmailTools(QFrame):
 # ==============================================================================================
 #  Install / upgrade OPS.mon from the exe
 # ==============================================================================================
+class SsmsOutput(QWidget):
+    """[2.4] Results / Messages like SSMS: a grid per result set, and the Messages text (PRINT, rows affected,
+    'Msg n, Level 16, State 1, Line n', Completion time)."""
+
+    def __init__(self, win):
+        super().__init__()
+        from PySide6.QtWidgets import QTabWidget
+        self.win = win
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget()
+        self.results = QWidget()
+        self.rv = QVBoxLayout(self.results)
+        self.rv.setContentsMargins(0, 0, 0, 0)
+        self.messages = QPlainTextEdit()
+        self.messages.setReadOnly(True)
+        self.messages.setFont(mono())
+        self.tabs.addTab(self.results, "Results")
+        self.tabs.addTab(self.messages, "Messages")
+        v.addWidget(self.tabs)
+
+    def show_text(self, text: str) -> None:
+        self.messages.setPlainText(text)
+        self.tabs.setCurrentWidget(self.messages)
+
+    def show_results(self, results) -> None:     # list of ScriptResult
+        while self.rv.count():
+            w = self.rv.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        sp = QSplitter(Qt.Vertical)
+        n = 0
+        for r in results:
+            for bo in r.batches:
+                for rs in bo.sets:
+                    if n >= 12:
+                        break
+                    m = ResultModel(self.win.p)
+                    m.load(rs)
+                    t, _ = _table(m)
+                    _fit(t, 320)
+                    sp.addWidget(t)
+                    n += 1
+        self.rv.addWidget(sp)
+        multi = len(results) > 1
+        text = "\n\n".join((f"----- {r.target} -----\n" if multi else "") + r.ssms_text() for r in results)
+        self.messages.setPlainText(text)
+        bad = any(not r.ok for r in results)
+        self.tabs.setTabText(0, f"Results ({n})")
+        self.tabs.setCurrentWidget(self.messages if bad or n == 0 else self.results)
+        self.messages.verticalScrollBar().setValue(self.messages.verticalScrollBar().maximum())
+
+
 class InstallDialog(QDialog):
+    """Install / upgrade OPS.mon from the installer built into the exe; the server label is put into the script."""
+
     def __init__(self, win, label: str, installed: str = "", parent=None):
         super().__init__(parent or win)
         self.win = win
         self.setWindowTitle("MON - install / upgrade OPS.mon")
-        self.resize(980, 700)
+        self.resize(1100, 760)
         v = QVBoxLayout(self)
         try:
             self.script = installer_text()
@@ -496,21 +551,38 @@ class InstallDialog(QDialog):
             self.script = ""
             v.addWidget(QLabel(str(exc)))
         bundled = installer_version(self.script) if self.script else "?"
-        head = QLabel(f"Installer in this MON Editor: <b>OPS.mon {bundled}</b>. On this server: "
-                      f"<b>{installed or 'not installed'}</b>. The script is re-runnable: an existing server label, mail "
-                      "profile, recipients and every check / setting you changed are kept.")
+        server = win.profile.name if win.profile else "?"
+        if not installed:
+            verdict, color = "not installed - install", "#2563eb"
+        elif ver_tuple(installed) < ver_tuple(bundled):
+            verdict, color = "upgrade available", "#b7791f"
+        elif ver_tuple(installed) == ver_tuple(bundled):
+            verdict, color = "up to date (re-running is safe)", "#16a34a"
+        else:
+            verdict, color = "server is NEWER than this MON Editor - download the latest exe", "#dc2626"
+        head = QLabel(f"<table cellpadding='4'><tr><td>Server</td><td><b>{server}</b></td></tr>"
+                      f"<tr><td>Installed</td><td><b>{installed or '-'}</b></td></tr>"
+                      f"<tr><td>New (in this MON Editor)</td><td><b>OPS.mon {bundled}</b></td></tr>"
+                      f"<tr><td></td><td><b style='color:{color}'>{verdict}</b></td></tr></table>"
+                      "Re-runnable: an existing server label, mail profile, recipients and every check / setting you changed are kept.")
         head.setWordWrap(True)
         v.addWidget(head)
         f = QFormLayout()
         self.e_label = QLineEdit(label)
-        self.e_label.setPlaceholderText("e.g. ENT-PROD - used in every mail subject")
-        f.addRow("Server label (new server only)", self.e_label)
+        self.e_label.setPlaceholderText("e.g. ENT-PROD - used in every mail subject (only for a server without a label)")
+        self.e_label.textChanged.connect(self._preview)
+        f.addRow("@NewServerLabel", self.e_label)
         v.addLayout(f)
-        self.out = QPlainTextEdit()
-        self.out.setReadOnly(True)
-        self.out.setFont(mono())
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setFont(mono())
+        self.preview.setMaximumHeight(150)
+        v.addWidget(self.preview)
+        self.out = SsmsOutput(win)
         v.addWidget(self.out, 1)
         bb = QDialogButtonBox(QDialogButtonBox.Close)
+        b_save = bb.addButton("Save script ...", QDialogButtonBox.ActionRole)
+        b_save.clicked.connect(self.save)
         self.b_run = bb.addButton("Install / upgrade now", QDialogButtonBox.ActionRole)
         self.b_run.setObjectName("Primary")
         self.b_run.setEnabled(bool(self.script))
@@ -518,18 +590,37 @@ class InstallDialog(QDialog):
         bb.rejected.connect(self.reject)
         v.addWidget(bb)
         self.succeeded = False
+        self._preview()
+
+    def _script(self) -> str:
+        return set_new_server_label(self.script, self.e_label.text().strip()) if self.script else ""
+
+    def _preview(self) -> None:
+        if not self.script:
+            return
+        lines = self._script().splitlines()
+        self.preview.setPlainText("\n".join(lines[:12]) + f"\n... ({len(lines):,} lines, generated for this server)")
+
+    def save(self) -> None:
+        if not self.script:
+            return
+        name = f"MON_Install_{installer_version(self.script)}_{self.e_label.text().strip() or 'server'}.sql"
+        fn, _ = QFileDialog.getSaveFileName(self, "Save installer", name, "SQL (*.sql)")
+        if fn:
+            Path(fn).write_text(self._script(), encoding="utf-8")
+            self.win.set_status(f"Saved {fn} - open it in SSMS and press F5 to run it there.")
 
     def run(self) -> None:
         label = self.e_label.text().strip()
         if not label:
             QMessageBox.information(self, APP_NAME, "Enter the server label (it is only used when the server has none yet).")
             return
-        script = set_new_server_label(self.script, label)
+        script = self._script()
         prof = ServerProfile(**vars(self.win.profile))
         prof.database = "master"            # the installer creates OPS when it is missing
         secrets, name = self.win.secrets, prof.name
         self.b_run.setEnabled(False)
-        self.out.setPlainText(f"Installing on {name} ... (1-3 minutes; the engine pauses until the self-test passes)\n")
+        self.out.show_text(f"Executing MON_Install.sql on {name} ... (1-3 minutes; the engine pauses until the self-test passes)")
         self.win._busy(True, f"Installing OPS.mon on {name} ...")
 
         def work():
@@ -542,22 +633,21 @@ class InstallDialog(QDialog):
         def done(res):
             self.win._busy(False)
             self.b_run.setEnabled(True)
-            self.out.setPlainText(res.text())
-            self.out.verticalScrollBar().setValue(self.out.verticalScrollBar().maximum())
+            self.out.show_results([res])
             failed = any("FAILED the self-test" in (b.error or "") for b in res.batches)
             self.succeeded = not res.connect_error and not failed and not res.errors
             if failed:
-                QMessageBox.warning(self, APP_NAME, "The install finished but its self-test failed - see the ERROR lines.\n\n"
+                QMessageBox.warning(self, APP_NAME, "The install finished but its self-test failed - see the Msg lines.\n\n"
                                     "Most common on a new server: the Database Mail profile. Emails > Mail setup, then run again.")
             elif res.errors:
-                QMessageBox.warning(self, APP_NAME, f"{len(res.errors)} batch(es) reported errors - see the output.")
+                QMessageBox.warning(self, APP_NAME, f"{len(res.errors)} batch(es) reported errors - see Messages.")
             else:
-                self.win.set_status(f"OPS.mon installed on {name}. Reconnecting ...")
+                self.win.set_status(f"OPS.mon installed on {name}. Close this window to reconnect.")
 
         def fail(e):
             self.win._busy(False)
             self.b_run.setEnabled(True)
-            self.out.appendPlainText("\nFAILED: " + e)
+            self.out.show_text(f"Cannot connect to {name}.\n{e}")
 
         self.win._tasks.append(run_task(work, done, fail))
 
@@ -768,17 +858,11 @@ class DeployPage(QWidget):
         self.editor = QPlainTextEdit()
         self.editor.setFont(mono())
         self.editor.setPlaceholderText("-- T-SQL; GO separates batches like in SSMS\nSELECT @@SERVERNAME, SYSUTCDATETIME();")
-        self.out = QPlainTextEdit()
-        self.out.setReadOnly(True)
-        self.out.setFont(mono())
-        self.m_res = ResultModel(win.p)
-        self.t_res, _ = _table(self.m_res)
+        self.output = SsmsOutput(win)
+        self.m_res = ResultModel(win.p)          # kept for the theme switch
         right = QSplitter(Qt.Vertical)
         right.addWidget(self.editor)
-        bottom = QSplitter(Qt.Horizontal)
-        bottom.addWidget(self.out)
-        bottom.addWidget(self.t_res)
-        right.addWidget(bottom)
+        right.addWidget(self.output)
         right.setSizes([420, 300])
         s = QSplitter(Qt.Horizontal)
         s.addWidget(left)
@@ -845,7 +929,7 @@ class DeployPage(QWidget):
                 q = ServerProfile(**vars(p))
                 q.database = db
                 profiles.append(q)
-        self.out.setPlainText(f"Deploying to {len(profiles)} server(s) in database {db} ...\n")
+        self.output.show_text(f"Executing on {len(profiles)} server(s) in database {db} ...")
         self.b_run.setEnabled(False)
         self.win._busy(True, "Deploying ...")
 
@@ -867,10 +951,7 @@ class DeployPage(QWidget):
         def done(results):
             self.win._busy(False)
             self.b_run.setEnabled(True)
-            self.out.setPlainText("\n\n".join(r.text() for r in results))
-            last = next((r.last_sets() for r in reversed(results) if r.last_sets()), [])
-            self.m_res.load(last[0] if last else ResultSet([], []))
-            _fit(self.t_res, 300)
+            self.output.show_results(results)
             ok = sum(1 for r in results if r.ok)
             self.win.set_status(f"Deploy finished: {ok}/{len(results)} server(s) without errors.")
             self._log(names, db, results)
@@ -878,7 +959,7 @@ class DeployPage(QWidget):
         def fail(e):
             self.win._busy(False)
             self.b_run.setEnabled(True)
-            self.out.appendPlainText("FAILED: " + e)
+            self.output.show_text("FAILED: " + e)
 
         self.win._tasks.append(run_task(work, done, fail))
 
@@ -1410,3 +1491,311 @@ class AccountsDialog(QDialog):
         self.win.save_config()
         self.search_now = find
         self.accept()
+
+
+# ==============================================================================================
+#  [2.4] Runbooks + Diagnose: what to do, live data for any warning / failure
+# ==============================================================================================
+class RunbooksPage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        from PySide6.QtWidgets import QTabWidget
+        self.win = win
+        self.books: dict[str, dict] = {}
+        v = QVBoxLayout(self)
+        v.setContentsMargins(6, 6, 6, 6)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Issue key"))
+        self.e_key = QLineEdit()
+        self.e_key.setPlaceholderText("from the alert mail or the Issues tab, e.g. BLOCKING:FrontOffice:254 (optional)")
+        top.addWidget(self.e_key, 2)
+        top.addWidget(QLabel("Database"))
+        self.e_db = QLineEdit()
+        self.e_db.setMaximumWidth(200)
+        top.addWidget(self.e_db)
+        self.b_run = QPushButton("Run diagnosis")
+        self.b_run.setObjectName("Primary")
+        self.b_run.setToolTip("EXEC OPS.mon.usp_Diagnose - read-only, safe on production")
+        self.b_run.clicked.connect(self.run)
+        top.addWidget(self.b_run)
+        b_html = QPushButton("Save / email result ...")
+        b_html.clicked.connect(self.export)
+        top.addWidget(b_html)
+        v.addLayout(top)
+        self.list = QListWidget()
+        self.list.setMaximumWidth(300)
+        self.list.currentItemChanged.connect(self._picked)
+        self.book = QTextBrowser()
+        self.fix = QPlainTextEdit()
+        self.fix.setFont(mono())
+        self.fix.setPlaceholderText("Fix template (never run automatically)")
+        b_deploy = QPushButton("Open fix in Deploy SQL")
+        b_deploy.setToolTip("Copies the template to the Deploy SQL tab - review, replace <...>, then deploy")
+        b_deploy.clicked.connect(self.to_deploy)
+        right_top = QWidget()
+        rt = QVBoxLayout(right_top)
+        rt.setContentsMargins(0, 0, 0, 0)
+        rt.addWidget(self.book, 3)
+        rt.addWidget(self.fix, 1)
+        rt.addWidget(b_deploy)
+        self.results = QTabWidget()
+        right = QSplitter(Qt.Vertical)
+        right.addWidget(right_top)
+        right.addWidget(self.results)
+        right.setSizes([360, 420])
+        s = QSplitter(Qt.Horizontal)
+        s.addWidget(self.list)
+        s.addWidget(right)
+        s.setSizes([260, 1200])
+        v.addWidget(s, 1)
+        self.last_sets: list[ResultSet] = []
+        self.override: tuple[str, str] = ("", "")      # (check, fix template filled for the diagnosed issue)
+        self._load_local()
+
+    def _load_local(self) -> None:
+        from ..help import CHECK_GUIDE
+        self.books = {k: {"check_code": k, "title": k, "first_step": todo, "steps": f"{what}\n\nWhy: {why}\n\nWhat to do: {todo}",
+                          "fix_sql": ""} for k, (what, why, todo) in CHECK_GUIDE.items()}
+        self._fill()
+
+    def load(self) -> None:
+        repo = self.win.repo
+        if repo is None or self.win.summary.get("not_installed"):
+            return
+
+        def done(rs):
+            if rs.rows:
+                self.books = {r["check_code"]: r for r in rs.dicts()}
+                self._fill()
+
+        self.win._tasks.append(run_task(repo.runbooks, done, lambda e: None))     # older OPS.mon: local help stays
+
+    def _fill(self) -> None:
+        cur = self.list.currentItem().data(Qt.UserRole) if self.list.currentItem() else None
+        self.list.clear()
+        for k, b in sorted(self.books.items()):
+            it = QListWidgetItem(f"{k}  -  {b.get('title')}")
+            it.setData(Qt.UserRole, k)
+            self.list.addItem(it)
+            if k == cur:
+                self.list.setCurrentItem(it)
+
+    def _picked(self, it, _prev=None) -> None:
+        if not it:
+            return
+        b = self.books.get(it.data(Qt.UserRole), {})
+        import html as _h
+        steps = _h.escape(str(b.get("steps") or "")).replace("\n", "<br>")
+        self.book.setHtml(f"<h2>{_h.escape(str(b.get('check_code')))} - {_h.escape(str(b.get('title')))}</h2>"
+                          f"<p><b>First step:</b> {_h.escape(str(b.get('first_step') or ''))}</p><p>{steps}</p>")
+        code = it.data(Qt.UserRole)
+        self.fix.setPlainText(self.override[1] if self.override[0] == code and self.override[1] else str(b.get("fix_sql") or ""))
+
+    def select_check(self, code: str) -> None:
+        for i in range(self.list.count()):
+            if self.list.item(i).data(Qt.UserRole) == code:
+                self.list.setCurrentRow(i)
+                return
+
+    def diagnose_issue(self, issue: dict) -> None:
+        self.e_key.setText(str(issue.get("issue_key") or ""))
+        self.e_db.setText(str(issue.get("database_name") or ""))
+        self.win.tabs.setCurrentIndex(self.win.tabs.indexOf(self))
+        self.run()
+
+    def run(self) -> None:
+        repo = self.win.repo
+        if repo is None:
+            return
+        key, db = self.e_key.text().strip(), self.e_db.text().strip()
+        check = "" if key else (self.list.currentItem().data(Qt.UserRole) if self.list.currentItem() else "")
+        self.b_run.setEnabled(False)
+        self.win.set_status("Diagnosing ...")
+
+        def done(sets):
+            self.b_run.setEnabled(True)
+            self.last_sets = sets
+            self.results.clear()
+            for i, rs in enumerate(sets):
+                if i == 0 and rs.rows:
+                    first = rs.dicts()[0]
+                    code = str(first.get("check_code") or "")
+                    self.override = (code, str(first.get("fix_template") or ""))
+                    if code:
+                        self.select_check(code)
+                    if first.get("fix_template"):
+                        self.fix.setPlainText(str(first.get("fix_template")))
+                m = ResultModel(self.win.p)
+                m.load(rs)
+                t, _ = _table(m)
+                _fit(t, 360)
+                self.results.addTab(t, "Issue + runbook" if i == 0 else f"Data {i}  ({len(rs.rows)})")
+            self.win.set_status(f"Diagnosis: {len(sets)} result set(s).")
+
+        def fail(e):
+            self.b_run.setEnabled(True)
+            if "usp_Diagnose" in e:
+                QMessageBox.information(self, APP_NAME, "This server has OPS.mon older than 5.13 - Doctor > Install / upgrade.")
+            else:
+                QMessageBox.warning(self, "MON - diagnose", e)
+
+        self.win._tasks.append(run_task(lambda: repo.diagnose(key, check, db), done, fail))
+
+    def to_deploy(self) -> None:
+        self.win.p_deploy.editor.setPlainText(self.fix.toPlainText())
+        self.win.tabs.setCurrentIndex(self.win.tabs.indexOf(self.win.p_deploy))
+        self.win.set_status("Fix template in Deploy SQL - replace <...>, tick the server, Deploy.")
+
+    def export(self) -> None:
+        if not self.last_sets:
+            return
+        from ..reports import page, table
+        body = "".join(f"<h3>{'Issue + runbook' if i == 0 else f'Data {i}'}</h3>" + table(rs, empty="(no rows)")
+                       for i, rs in enumerate(self.last_sets))
+        label = str(self.win.summary.get("server_label") or "")
+        title = f"Diagnosis {self.e_key.text().strip() or (self.list.currentItem().data(Qt.UserRole) if self.list.currentItem() else '')}"
+        html_doc = page(title, label, body)
+        to = str(self.win._setting_effective("report_recipients") or "")
+        dlg = PreviewDialog(f"[{label}] {title}", html_doc, to, self)
+        if dlg.exec() == QDialog.Accepted:
+            self.win.email_tools.send(dlg.e_subj.text(), html_doc, dlg.e_to.text(), test=False)
+
+
+# ==============================================================================================
+#  [2.4] Fleet: every saved server at a glance
+# ==============================================================================================
+class FleetPage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        v = QVBoxLayout(self)
+        v.setContentsMargins(6, 6, 6, 6)
+        row = QHBoxLayout()
+        self.b_go = QPushButton("Check all servers")
+        self.b_go.setObjectName("Primary")
+        self.b_go.clicked.connect(self.run)
+        row.addWidget(self.b_go)
+        self.b_up = QPushButton("Upgrade selected servers")
+        self.b_up.setToolTip("Run the OPS.mon installer built into this exe on the selected servers, one after another "
+                             "(label = server name when a server has none yet)")
+        self.b_up.clicked.connect(self.upgrade_selected)
+        row.addWidget(self.b_up)
+        hint = QLabel("One row per saved server: open critical / warning issues, engine, OPS.mon version (and the newer one in "
+                      "this exe), heartbeat. Double-click a row to connect.")
+        hint.setObjectName("Muted")
+        row.addWidget(hint, 1)
+        v.addLayout(row)
+        self.m = ResultModel(win.p)
+        self.t, self.px = _table(self.m)
+        self.t.doubleClicked.connect(self._open)
+        v.addWidget(self.t, 1)
+
+    def run(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        profiles = [ServerProfile(**vars(p)) for p in self.win.cfg.profiles]
+        if not profiles:
+            return
+        secrets = self.win.secrets
+        new = installer_version()
+        self.b_go.setEnabled(False)
+        self.win.set_status(f"Checking {len(profiles)} server(s) ...")
+
+        def one(p):
+            from ..db import MON_MISSING_HINTS
+            r = None
+            try:
+                r = MonRepository(Connector(p, secrets, login_timeout=10))
+                s = r.summary()
+                now, beat = s.get("now_utc"), s.get("engine_heartbeat_utc")
+                age = int((now - beat).total_seconds() // 60) if now and beat else None
+                state = "CRITICAL" if s.get("open_critical") else ("WARNING" if s.get("open_warning") else "OK")
+                if str(s.get("engine_enabled")) != "1" or age is None or age > 15:
+                    state = "ENGINE " + ("PAUSED" if str(s.get("engine_enabled")) != "1" else "STALE")
+                cur = str(s.get("mon_version") or "")
+                return [p.name, p.environment, state, s.get("open_critical"), s.get("open_warning"), cur,
+                        new if new and ver_tuple(cur) < ver_tuple(new) else "", f"{age} min ago" if age is not None else "never",
+                        s.get("dbs_monitored"), ""]
+            except Exception as exc:
+                msg = str(exc)
+                st = "NOT INSTALLED" if any(h in msg for h in MON_MISSING_HINTS) else "ERROR"
+                return [p.name, p.environment, st, None, None, None, new if st == "NOT INSTALLED" else "", None, None,
+                        msg.splitlines()[0][:200]]
+            finally:
+                if r is not None:
+                    r.close()
+
+        def work():
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                return list(ex.map(one, profiles))
+
+        def done(rows):
+            self.b_go.setEnabled(True)
+            order = {"CRITICAL": 0, "ERROR": 1, "ENGINE STALE": 2, "ENGINE PAUSED": 3, "WARNING": 4, "NOT INSTALLED": 5, "OK": 6}
+            rows.sort(key=lambda r: (order.get(str(r[2]), 9), str(r[0])))
+            self.m.load(ResultSet(["server", "account", "status", "critical", "warning", "ops_mon", "upgrade_to", "heartbeat",
+                                   "dbs_monitored", "error"], rows))
+            _fit(self.t, 420)
+            bad = sum(1 for r in rows if r[2] not in ("OK",))
+            self.win.set_status(f"Fleet: {len(rows)} server(s), {bad} need attention.")
+
+        self.win._tasks.append(run_task(work, done, lambda e: (self.b_go.setEnabled(True), QMessageBox.warning(self, APP_NAME, e))))
+
+    def upgrade_selected(self) -> None:
+        rows = self.t.selectionModel().selectedRows()
+        names = [str(self.m.row_dict(self.px.mapToSource(r).row()).get("server")) for r in rows]
+        profs = [self.win.cfg.profile(n) for n in names if self.win.cfg.profile(n)]
+        if not profs:
+            QMessageBox.information(self, APP_NAME, "Select the servers (rows) to upgrade - Check all servers first.")
+            return
+        try:
+            base = installer_text()
+        except FileNotFoundError as exc:
+            QMessageBox.information(self, APP_NAME, str(exc))
+            return
+        if QMessageBox.question(self, "MON - upgrade", f"Install / upgrade OPS.mon {installer_version(base)} on:\n  "
+                                + "\n  ".join(p.name for p in profs) + "\n\nOne after another; existing labels and settings are kept.") \
+                != QMessageBox.Yes:
+            return
+        secrets = self.win.secrets
+        dlg = QDialog(self)
+        dlg.setWindowTitle("MON - upgrade servers")
+        dlg.resize(1100, 720)
+        lay = QVBoxLayout(dlg)
+        out = SsmsOutput(self.win)
+        lay.addWidget(out)
+        out.show_text(f"Executing MON_Install.sql on {len(profs)} server(s) ...")
+        dlg.show()
+        jobs = []
+        for p in profs:
+            q = ServerProfile(**vars(p))
+            q.database = "master"
+            jobs.append((q, set_new_server_label(base, p.name)))
+
+        def work():
+            from ..features import ScriptResult
+            res = []
+            for q, script in jobs:
+                try:
+                    conn = Connector(q, secrets, login_timeout=20).connect()
+                except Exception as exc:
+                    res.append(ScriptResult(q.name, connect_error=str(exc)))
+                    continue
+                try:
+                    res.append(run_script(conn, script, target=q.name))
+                finally:
+                    conn.close()
+            return res
+
+        def done(res):
+            out.show_results(res)
+            ok = sum(1 for r in res if r.ok)
+            self.win.set_status(f"Upgrade: {ok}/{len(res)} server(s) without errors. Check all servers to see the new versions.")
+
+        self.win._tasks.append(run_task(work, done, lambda e: out.show_text("FAILED: " + e)))
+
+    def _open(self, idx) -> None:
+        name = self.m.row_dict(self.px.mapToSource(idx).row()).get("server")
+        i = self.win.c_server.findData(name)
+        if i >= 0:
+            self.win.c_server.setCurrentIndex(i)
+            self.win.connect_server()

@@ -27,14 +27,14 @@ from ..discovery import discover_all
 from ..db import DB_BIT_COLUMNS, EDITABLE, ChangeSet, Connector, MonRepository, ResultSet, to_text
 from .connect_dialog import ConnectDialog
 from .models import EditableModel, FilterProxy, PillDelegate, ResultModel, run_task
-from .pages import AccountsDialog, DdlPage, DeployPage, DoctorPage, DriftPage, EmailTools, HelpPage, ReportsPage, SecretDialog
+from .pages import AccountsDialog, FleetPage, RunbooksPage, DdlPage, DeployPage, DoctorPage, DriftPage, EmailTools, HelpPage, ReportsPage, SecretDialog
 from ..db import DbError
-from ..features import IMPORTANT_SETTINGS
+from ..features import IMPORTANT_SETTINGS, installer_version, ver_tuple
 from .theme import palette, stylesheet
 
 # tab order = the PowerShell editor, then the two new pages
 TABS = ["Databases", "Server checks", "Settings", "Backup retention", "Ola CommandLog", "Emails", "Change log",
-        "Issues", "Overview", "Reports", "Config drift", "DDL changes", "Deploy SQL", "Doctor", "Help"]
+        "Issues", "Overview", "Reports", "Runbooks", "Fleet", "Config drift", "DDL changes", "Deploy SQL", "Doctor", "Help"]
 NEEDS_MON = {"Databases", "Server checks", "Settings", "Backup retention", "Ola CommandLog", "Emails", "Change log",
              "Issues", "Overview", "DDL changes", "Config drift"}
 MON_MISSING = ("Invalid object name 'mon.", "mon.fn_Setting", "Cannot find either column \"mon\"")
@@ -283,6 +283,13 @@ class MainWindow(QMainWindow):
         b.addSpacing(10)
         b.addWidget(self.b_apply)
         b.addStretch(1)
+        self.b_upgrade = QPushButton("")
+        self.b_upgrade.setObjectName("Primary")
+        self.b_upgrade.setToolTip("The OPS.mon installer built into this MON Editor is newer than the server's: "
+                                  "click to see both versions, the generated script, and deploy it")
+        self.b_upgrade.clicked.connect(lambda: self.p_doctor.install())
+        self.b_upgrade.hide()
+        b.addWidget(self.b_upgrade)
         self.server_chip = QLabel("")
         self.server_chip.setObjectName("Chip")
         self.server_chip.hide()
@@ -311,6 +318,10 @@ class MainWindow(QMainWindow):
         self._build_overview()
         self.p_reports = ReportsPage(self)
         self._tab("Reports", self.p_reports)
+        self.p_runbooks = RunbooksPage(self)
+        self._tab("Runbooks", self.p_runbooks)
+        self.p_fleet = FleetPage(self)
+        self._tab("Fleet", self.p_fleet)
         self.p_drift = DriftPage(self)
         self._tab("Config drift", self.p_drift)
         self.p_ddl = DdlPage(self)
@@ -472,7 +483,7 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(w)
         v.setContentsMargins(6, 6, 6, 6)
         row = QHBoxLayout()
-        for text, fn in (("Acknowledge ...", self._ack), ("Un-acknowledge", self._unack),
+        for text, fn in (("Diagnose / runbook", self._diagnose), ("Acknowledge ...", self._ack), ("Un-acknowledge", self._unack),
                          ("Mute ...", self._mute), ("Resolve ...", self._resolve)):
             btn = QPushButton(text)
             btn.clicked.connect(fn)
@@ -698,6 +709,21 @@ class MainWindow(QMainWindow):
 
         self._tasks.append(run_task(work, done, fail))
 
+    def _show_upgrade(self, summary: dict) -> None:
+        """[2.4] Upgrade / install button with both versions when the exe carries a newer OPS.mon."""
+        new = installer_version()
+        cur = str(summary.get("mon_version") or "")
+        if not new:
+            self.b_upgrade.hide()
+        elif summary.get("not_installed"):
+            self.b_upgrade.setText(f"Install OPS.mon {new}")
+            self.b_upgrade.show()
+        elif ver_tuple(cur) < ver_tuple(new):
+            self.b_upgrade.setText(f"Upgrade OPS.mon {cur or '?'} \u2192 {new}")
+            self.b_upgrade.show()
+        else:
+            self.b_upgrade.hide()
+
     @staticmethod
     def _open(p: ServerProfile, secrets, pwd: str | None = None) -> tuple:
         """Connect; [2.0] a server without OPS.mon (or without the OPS database) still connects, for the Doctor."""
@@ -738,6 +764,7 @@ class MainWindow(QMainWindow):
         self.loaded.clear()
         self._update_pending()
         self.p_deploy.fill_targets()
+        self._show_upgrade(summary)
         if summary.get("not_installed"):
             self.server_chip.setText(f"{profile.name}  ·  {repo.connector.login_name}  ·  OPS.mon not installed")
             self.server_chip.show()
@@ -992,6 +1019,13 @@ class MainWindow(QMainWindow):
             return
         if tab in ("Deploy SQL", "Help"):
             return
+        if tab == "Runbooks":
+            if tab not in self.loaded:
+                self.p_runbooks.load()
+                self.loaded.add(tab)
+            return
+        if tab == "Fleet":
+            return
         if tab == "Reports":
             if force and self.p_reports.key:
                 self.p_reports.show_report(self.p_reports.key)
@@ -1128,8 +1162,9 @@ class MainWindow(QMainWindow):
                 self.px_set.setFilterFixedString(text)
             return
         targets = {"Databases": [self.px_db], "Server checks": [self.px_srv], "Issues": [self.px_issues],
-                   "DDL changes": self.p_ddl.proxies, "Doctor": [self.p_doctor.px], "Config drift": [self.p_drift.px]}.get(tab)
-        if tab in ("Deploy SQL", "Help", "Reports"):
+                   "DDL changes": self.p_ddl.proxies, "Doctor": [self.p_doctor.px], "Config drift": [self.p_drift.px],
+                   "Fleet": [self.p_fleet.px]}.get(tab)
+        if tab in ("Deploy SQL", "Help", "Reports", "Runbooks"):
             return
         if targets is None:
             targets = [g.proxy for g in self._grids() if self.tabs.currentWidget().isAncestorOf(g)]
@@ -1327,6 +1362,11 @@ class MainWindow(QMainWindow):
             self.set_status(ok_msg)
             self.refresh(force=True)
         self._run(fn, done, "Saving ...")
+
+    def _diagnose(self) -> None:
+        r = self._selected_issue()
+        if r:
+            self.p_runbooks.diagnose_issue(r)
 
     def _ack(self) -> None:
         r = self._selected_issue()
