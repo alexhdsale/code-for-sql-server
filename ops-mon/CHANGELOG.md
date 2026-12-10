@@ -2,6 +2,17 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## OPS.mon 5.12.2 + MON Editor 2.1.1 — 2026-12-10
+- **DDL changes from every source SQL Server already has** (new setting `ddl_sources`, default `AUTO` = all that exist), so changes are captured even where MON may not create its own XE session:
+  - `XE` MON's own session `MON_DDL` (login, host, app, statement);
+  - `XE_OTHER` any other running Extended Events session that captures `object_created / altered / deleted` (ring buffer or event_file);
+  - `AUDIT` running SQL Server Audit files (object, permission, principal and role changes);
+  - `TRACE` the default trace, now also logins, users, server / database role membership and GRANT / DENY / REVOKE;
+  - `ERRORLOG` "Setting database option … for database …" (recovery model, read only, …);
+  - `SNAPSHOT` sys.objects of every database compared every 15 minutes (created / modified / renamed / dropped) - needs no permission beyond reading the databases; cannot tell who.
+  The same change seen by several sources is stored once, best source first (XE > XE_OTHER > AUDIT > TRACE > ERRORLOG > SNAPSHOT). `ddl_capture` now only controls MON's own session.
+- MON Editor 2.1.1: DDL changes tab shows which sources are active.
+
 ## MON Editor 2.1.0 + OPS.mon 5.12.1 — 2026-12-10
 **OPS.mon 5.12.1** (installer, safe over 5.12.0 / 5.11.x):
 - **Backup retention gaps:** `GAPS` now means only a real **LOG chain break (LSN) after the newest FULL** — point-in-time restore is broken until the next FULL — and raises a **CRITICAL** RETENTION issue ("take a FULL backup"). Slow intervals (a late LOG or a missed FULL) and breaks that a later FULL closed are shown as history only (`Gaps (history)` column, small text in the daily report) and never alert. Copy-only log backups are ignored for the chain. Older snapshots are corrected on install.
