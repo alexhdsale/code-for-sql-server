@@ -2,6 +2,15 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## OPS.mon 5.13.0 + MON Editor 2.4.0 — 2026-12-10
+- **Runbooks** for every check (`mon.Runbook`: first step, steps, fix template; source `build/runbooks.py`, also [docs/OPS_mon_Runbooks.md](docs/OPS_mon_Runbooks.md)).
+- **`mon.usp_Diagnose @IssueKey / @Check / @Database`** — read-only live diagnosis of any warning or failure: the issue + its runbook, then the data for that check (blocking chain and open transactions, log space / VLFs / oldest transaction, backup history and RDS task status, top CPU / I/O statements, tempdb consumers, failed job steps, mail event log ...).
+- **Alert mails** show, per issue, the **Next step** and **More info: `EXEC OPS.mon.usp_Diagnose @IssueKey = N'...';`**.
+- MON Editor 2.4: **Runbooks** tab (runbook per check, Run diagnosis with result grids, Open fix in Deploy SQL, save / email the result), Issues tab **Diagnose / runbook**, **Fleet** tab (every saved server: critical / warning / engine / version / heartbeat, double-click to connect).
+- **Upgrade check:** when the installer inside MON Editor is newer than the server's OPS.mon, the action bar shows **Upgrade OPS.mon 5.11.1 → 5.13.0** (or *Install OPS.mon …*). One click opens the install window: server, installed and new version, the generated script with `@NewServerLabel` filled in (*Save script…* for SSMS), **Install / upgrade now**. Fleet tab: *upgrade_to* column and **Upgrade selected servers**.
+- **SSMS-style output** for installs and Deploy SQL: *Results* (a grid per result set) and *Messages* (PRINT lines, `(n rows affected)`, `Msg n, Level 16, State 1, Line n`, `Completion time: …`).
+- Docs: [Complete guide](docs/OPS_mon_Complete_Guide.md), [Introduction for managers and DBAs](docs/OPS_mon_Introduction.md) (also .docx / .pdf).
+
 ## MON Editor 2.3.0 — 2026-12-10 (no SQL change)
 - **Emails tab → Recent / now:** pick a window (last 1 / 3 / 6 / 12 / 24 h) and send **What happened in the window** (only issue changes, blocking episodes, job failures, deadlocks, error log, CPU peak, failed logins and DDL changes of those hours - not the daily report's "since the last report" history), **Current activity** (live: blocking chains, running requests, open transactions > 1 min, tempdb, waits, CPU) or **both** in one mail. The subject carries the counts, e.g. `[MS-APP-PROD] Last 6 hours: 2 opened, 1 resolved, 1 blocking, 0 job failures`. Also on the Reports tab (Last 6 hours, Current activity) with auto-refresh.
 
