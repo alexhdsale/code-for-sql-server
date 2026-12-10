@@ -184,7 +184,11 @@ def build_help_html(catalog: ResultSet | None = None, settings: ResultSet | None
              "<li><b>Secret...</b> - re-read the login from Secrets Manager after a rotation, see when it changed, copy the password for SSMS.</li>"
              "<li><b>Doctor</b> - checks the jobs, engine, last install, DDL capture and Database Mail; <i>Fix all</i> repairs them. "
              "Runs automatically on every connect. Install / upgrade OPS.mon from the exe (the installer is built in).</li>"
-             "<li><b>DDL changes</b> - who created / altered / dropped what, where and when, with the statement.</li>"
+             "<li><b>DDL changes</b> - who created / altered / dropped what, where and when, with the statement. Sources "
+             "(setting ddl_sources, AUTO = all that exist): MON's XE session, other running XE sessions with object events, "
+             "SQL Server Audit files, the default trace (also logins, users, roles, GRANT / DENY / REVOKE), the error log "
+             "(database options) and a schema snapshot of sys.objects every 15 min (works with no permissions at all, but "
+             "cannot tell who). The Source column says where each row came from; one change is stored once.</li>"
              "<li><b>Deploy SQL</b> - run a script (GO batches, like SSMS) on one or many servers, results per server.</li>"
              "<li><b>Settings</b> - pick <i>Important</i> in Category for the settings you change most; APPLY saves (audited in Change log).</li>"
              "</ul></body></html>")
