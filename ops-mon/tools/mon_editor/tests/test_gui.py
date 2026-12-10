@@ -350,6 +350,7 @@ def test_diagnose_from_issues_and_fleet(qapp, monkeypatch):
                 raise RuntimeError("Login timeout expired")
     monkeypatch.setattr(pages, "MonRepository", R)
     goto(w, qapp, "Fleet")
+    w.p_fleet.cb_aws.setChecked(False)
     w.p_fleet.run()
     pump(qapp, 1.0)
     rows = [w.p_fleet.m.row_dict(i) for i in range(w.p_fleet.m.rowCount())]
