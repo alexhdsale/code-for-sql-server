@@ -320,10 +320,56 @@ class EmailTools(QFrame):
             grid.addWidget(b, i // 6, i % 6)
             self.buttons[k.key] = b
         v.addLayout(grid)
+        # [2.3] reports of a recent time window / right now (not "since the last daily report")
+        now_row = QHBoxLayout()
+        t2 = QLabel("Recent / now")
+        t2.setObjectName("H2")
+        now_row.addWidget(t2)
+        now_row.addSpacing(8)
+        now_row.addWidget(QLabel("Window"))
+        self.c_hours = QComboBox()
+        for h in (1, 3, 6, 12, 24):
+            self.c_hours.addItem(f"last {h} h", h)
+        self.c_hours.setCurrentIndex(2)
+        now_row.addWidget(self.c_hours)
+        for key, text, tip in (("window", "What happened in the window", "Issue changes, blocking, job failures, deadlocks, error log, "
+                                "CPU, failed logins and DDL changes of the chosen hours only."),
+                               ("now", "Current activity", "Blocking chains, running requests, open transactions, tempdb, "
+                                "waits and CPU right now (live DMVs)."),
+                               ("both", "Window + current activity", "Both in one mail.")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, k=key: self.recent(k))
+            now_row.addWidget(b)
+        now_row.addStretch(1)
+        v.addLayout(now_row)
         self.status = QLabel("")
         self.status.setObjectName("Muted")
         self.status.setWordWrap(True)
         v.addWidget(self.status)
+
+    def recent(self, key: str) -> None:
+        from ..reports import build_report
+        if self.win.repo is None:
+            QMessageBox.information(self, APP_NAME, "Connect to a server first.")
+            return
+        repo, label, hours = self.win.repo, self._label(), self.c_hours.currentData()
+        self.status.setText("Building ...")
+
+        def done(res):
+            subject, body = res
+            to = self.e_to.text().strip() or str(self.win._setting_effective("report_recipients") or "")
+            if self.k_preview.isChecked():
+                dlg = PreviewDialog(subject, body, to, self)
+                if dlg.exec() != QDialog.Accepted:
+                    self.status.setText("Not sent.")
+                    return
+                to, subject = dlg.e_to.text(), dlg.e_subj.text()
+            self.send(subject, body, to, test=False)
+
+        self.win._tasks.append(run_task(lambda: build_report(repo, key, label, hours), done,
+                                        lambda e: (self.status.setText("Failed: " + e.splitlines()[0]),
+                                                   QMessageBox.warning(self, "MON - report", e))))
 
     # -- helpers --------------------------------------------------------------------------------
     def _label(self) -> str:
@@ -374,13 +420,14 @@ class EmailTools(QFrame):
         self.win._tasks.append(run_task(work, done, lambda e: (self.status.setText("Failed: " + e.splitlines()[0]),
                                                                 QMessageBox.warning(self, "MON - test email", e))))
 
-    def send(self, subject: str, body: str, to: str) -> None:
+    def send(self, subject: str, body: str, to: str, test: bool = True) -> None:
         items = parse_recipients(to)
         bad = invalid_recipients(items)
         if not items or bad:
             QMessageBox.warning(self, APP_NAME, "Recipients are missing or not valid: " + ", ".join(bad or ["(empty)"]))
             return
-        subject = subject if subject.startswith("[TEST]") else "[TEST] " + subject
+        if test and not subject.startswith("[TEST]"):
+            subject = "[TEST] " + subject
         repo = self.win.repo
         self.status.setText(f"Sending to {', '.join(items)} ...")
 
@@ -1196,7 +1243,7 @@ class ReportsPage(QWidget):
         to = self.win._setting_effective("report_recipients") or ""
         dlg = PreviewDialog(f"[{self._label()}] {self.title}", self.html, str(to), self)
         if dlg.exec() == QDialog.Accepted:
-            self.win.email_tools.send(dlg.e_subj.text().replace("[TEST] ", ""), self.html, dlg.e_to.text())
+            self.win.email_tools.send(dlg.e_subj.text(), self.html, dlg.e_to.text(), test=False)
 
 
 # ==============================================================================================
