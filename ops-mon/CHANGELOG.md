@@ -2,6 +2,9 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## MON Editor 2.2.0 — 2026-12-10 (no SQL change)
+- **Stage / QA / Dev servers from AWS Secrets Manager:** *AWS accounts...* (and Find servers itself) reads every account your IAM Identity Center sign-in can open (the same list as the AWS access portal), adds one AWS profile per account to `~/.aws/config` (`<Role>-<AccountId>`, same sso-session, the role you already use when the account has it; a backup `config.mon-backup` is kept) and Find servers searches every ticked account for SQL Servers and their secrets. No `aws configure sso` per account, no password. Servers show their account: `AB-STG   [Stage]`.
+
 ## OPS.mon 5.12.2 + MON Editor 2.1.1 — 2026-12-10
 - **DDL changes from every source SQL Server already has** (new setting `ddl_sources`, default `AUTO` = all that exist), so changes are captured even where MON may not create its own XE session:
   - `XE` MON's own session `MON_DDL` (login, host, app, statement);
