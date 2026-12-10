@@ -1,7 +1,7 @@
 /*
 ================================================================================
     MON  -  UNINSTALL   (removes the OPS.mon monitoring solution completely)
-    Removes: SQL Agent jobs "MON - Engine" and "MON - Digest & Watchdog",
+    Removes: SQL Agent jobs "MON - Engine" and "MON - Digest & Watchdog", the DDL session MON_DDL [5.12],
              every object in schema [mon] of database OPS, and the schema itself.
     Does NOT touch: OPS.monitor (rev 4), any other schema, Database Mail, Ola, msdb history.
 
@@ -32,6 +32,10 @@ INSERT @drop(stmt, what)
 SELECT N'EXEC msdb.dbo.sp_delete_job @job_name = N''' + REPLACE(name, N'''', N'''''') + N''', @delete_unused_schedule = 1;',
        N'SQL Agent job ' + name
 FROM msdb.dbo.sysjobs WHERE name IN (N'MON - Engine', N'MON - Digest & Watchdog');
+
+/* 1b. [5.12] DDL capture session (server level) */
+IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'MON_DDL')
+    INSERT @drop(stmt, what) VALUES (N'DROP EVENT SESSION [MON_DDL] ON SERVER;', N'Extended Events session MON_DDL');
 
 /* 2. foreign keys inside mon (none by design, kept for safety) */
 INSERT @drop(stmt, what)

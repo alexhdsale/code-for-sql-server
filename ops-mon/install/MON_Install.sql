@@ -37,7 +37,7 @@ GO
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.11.3 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.12.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -101,6 +101,9 @@ GO
                     rebuild (the engine does them in its next cycles), each install step prints its duration.
              5.11.1: fix Msg 102 in the initial-collection batch (EXEC parameter = expression); the release gate fails
                     when that batch did not run.
+             5.12.0: DDL change tracking (mon.DdlEvent, XE session MON_DDL or the default trace: who / what / where /
+                     when / statement), self-healing (mon.usp_SelfHeal hourly: re-enables jobs, restarts the engine,
+                     the DDL session and Database Mail; mon.SelfHealLog).
              5.11.3: re-running the installer in the same SSMS window no longer prints 'There is already an object
                      named #MailProf' (the mail_profile check was skipped on the second run).
              5.11.2: tempdb check mail listed only ONE finding when there were several (variable concatenation with
@@ -249,7 +252,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.11.3';
+DECLARE @version varchar(20) = '5.12.0';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -4003,6 +4006,299 @@ BEGIN
     FROM mon.TempdbTopConsumer AS c WHERE c.sample_utc >= DATEADD(HOUR, -24, SYSUTCDATETIME())
     ORDER BY c.total_mb DESC;
 END;
+GO
+/* =============================================================================
+   SECTION 7d  -  DDL CHANGE TRACKING  [5.12]
+   Who created / altered / dropped what, where and when - every database on the server.
+   * Source 1 (preferred): Extended Events session MON_DDL (ring buffer, in memory only, no files):
+       object_created / object_altered / object_deleted, commit phase only, tempdb and auto
+       statistics excluded. Captures login, host, application and the statement text.
+   * Source 2 (fallback): the SQL Server default trace (events 46 / 47 / 164) when this login may
+       not create event sessions. No statement text there.
+   * The engine copies new events into mon.DdlEvent every collect cycle; the session is re-created /
+     restarted automatically when it is missing or stopped (self-healing).
+   Settings: ddl_capture (AUTO | XE | TRACE | OFF), ddl_ignore_index_maintenance, retention_ddl_days.
+   Read:     EXEC mon.usp_ShowDdlEvents @Hours = 168, @Database = NULL, @Login = NULL;
+   ============================================================================= */
+
+INSERT mon.Setting(setting_name, setting_value, value_type, category, description)
+SELECT v.n, v.v, v.t, v.c, v.d
+FROM (VALUES
+    ('ddl_capture',                    N'AUTO', 'text', 'ddl',
+     N'[5.12] DDL change tracking: AUTO = Extended Events session MON_DDL, or the default trace when XE is not allowed; XE; TRACE; OFF.'),
+    ('ddl_ignore_index_maintenance',   N'1',    'bit',  'ddl',
+     N'[5.12] 1 = ignore ALTER INDEX REBUILD / REORGANIZE (index maintenance jobs), keep CREATE / DROP INDEX.'),
+    ('retention_ddl_days',             N'400',  'int',  'ddl',
+     N'[5.12] Days of DDL history kept in mon.DdlEvent.')
+) AS v(n, v, t, c, d)
+WHERE NOT EXISTS (SELECT 1 FROM mon.Setting AS s WHERE s.setting_name = v.n);
+GO
+
+IF OBJECT_ID(N'mon.DdlEvent', N'U') IS NULL
+BEGIN
+    CREATE TABLE mon.DdlEvent
+    (
+        ddl_event_id   bigint         IDENTITY(1,1) NOT NULL CONSTRAINT PK_mon_DdlEvent PRIMARY KEY,
+        event_utc      datetime2(3)   NOT NULL,
+        action         varchar(10)    NOT NULL,          /* CREATE | ALTER | DROP */
+        object_type    nvarchar(60)   NULL,
+        database_name  sysname        NULL,
+        object_name    nvarchar(256)  NULL,
+        login_name     nvarchar(256)  NULL,
+        host_name      nvarchar(256)  NULL,
+        app_name       nvarchar(256)  NULL,
+        sql_text       nvarchar(4000) NULL,
+        source         varchar(10)    NOT NULL,          /* XE | TRACE */
+        collected_utc  datetime2(0)   NOT NULL CONSTRAINT DF_mon_DdlEvent_Col DEFAULT SYSUTCDATETIME(),
+        event_hash     binary(32)     NOT NULL
+    );
+    CREATE UNIQUE INDEX UX_mon_DdlEvent_Hash ON mon.DdlEvent(event_hash) WITH (IGNORE_DUP_KEY = ON);
+    CREATE INDEX IX_mon_DdlEvent_Utc ON mon.DdlEvent(event_utc) INCLUDE (database_name, login_name, action);
+END;
+GO
+
+/* Object type code (trace / XE numeric value = two ASCII chars, little-endian) -> readable name. */
+CREATE OR ALTER FUNCTION mon.fn_DdlObjectType(@code int)
+RETURNS nvarchar(60)
+AS
+BEGIN
+    DECLARE @c varchar(2) = RTRIM(CONCAT(CHAR(@code % 256), CHAR(@code / 256)));
+    RETURN CASE @c
+        WHEN 'U'  THEN N'TABLE'           WHEN 'V'  THEN N'VIEW'             WHEN 'P'  THEN N'PROCEDURE'
+        WHEN 'FN' THEN N'FUNCTION'        WHEN 'IF' THEN N'FUNCTION'         WHEN 'TF' THEN N'FUNCTION'
+        WHEN 'TR' THEN N'TRIGGER'         WHEN 'IX' THEN N'INDEX'            WHEN 'SN' THEN N'SYNONYM'
+        WHEN 'SO' THEN N'SEQUENCE'        WHEN 'SC' THEN N'SCHEMA'           WHEN 'US' THEN N'USER'
+        WHEN 'SL' THEN N'LOGIN'           WHEN 'SU' THEN N'LOGIN'            WHEN 'DB' THEN N'DATABASE'
+        WHEN 'TT' THEN N'TABLE TYPE'      WHEN 'TY' THEN N'TYPE'             WHEN 'RL' THEN N'ROLE'
+        WHEN 'SG' THEN N'SERVER ROLE'     WHEN 'ST' THEN N'STATISTICS'       WHEN 'D'  THEN N'CONSTRAINT'
+        WHEN 'C'  THEN N'CONSTRAINT'      WHEN 'F'  THEN N'CONSTRAINT'       WHEN 'PK' THEN N'CONSTRAINT'
+        WHEN 'UQ' THEN N'CONSTRAINT'      WHEN 'AS' THEN N'ASSEMBLY'         WHEN 'PF' THEN N'PARTITION FUNCTION'
+        WHEN 'PS' THEN N'PARTITION SCHEME' WHEN 'SQ' THEN N'QUEUE'           WHEN 'SV' THEN N'SERVICE'
+        WHEN 'EN' THEN N'EVENT NOTIFICATION' WHEN 'XM' THEN N'XML SCHEMA'    WHEN 'CT' THEN N'CERTIFICATE'
+        ELSE NULLIF(CONCAT(N'TYPE ', @c), N'TYPE ') END;
+END;
+GO
+
+/* Create / start the MON_DDL session (or confirm the trace fallback). Safe to call often. */
+CREATE OR ALTER PROCEDURE mon.usp_EnsureDdlCapture
+    @Source varchar(10) = NULL OUTPUT,           /* XE | TRACE | OFF | NONE */
+    @Note   nvarchar(400) = NULL OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @mode varchar(10) = UPPER(ISNULL(NULLIF(LTRIM(RTRIM(mon.fn_Setting('ddl_capture'))), N''), N'AUTO')),
+            @skip_ix bit = ISNULL(mon.fn_SettingInt('ddl_ignore_index_maintenance'), 1),
+            @sql nvarchar(max);
+    SET @Note = NULL;
+
+    IF @mode = 'OFF'
+    BEGIN
+        BEGIN TRY
+            IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'MON_DDL')
+                EXEC sys.sp_executesql N'DROP EVENT SESSION [MON_DDL] ON SERVER;';
+        END TRY BEGIN CATCH END CATCH;
+        SELECT @Source = 'OFF', @Note = N'ddl_capture = OFF';
+        RETURN;
+    END;
+
+    IF @mode IN ('AUTO', 'XE')
+    BEGIN
+        BEGIN TRY
+            IF NOT EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'MON_DDL')
+            BEGIN
+                /* ddl_phase 1 = commit; database_id 2 = tempdb; object_type 21587 = STATISTICS, 22601 = INDEX */
+                DECLARE @where nvarchar(400) = N'[ddl_phase] = (1) AND [database_id] <> (2) AND [object_type] <> (21587)',
+                        @act nvarchar(400) = N'sqlserver.server_principal_name, sqlserver.client_hostname, sqlserver.client_app_name, sqlserver.database_name, sqlserver.sql_text';
+                SET @sql = CONCAT(N'CREATE EVENT SESSION [MON_DDL] ON SERVER ',
+                    N'ADD EVENT sqlserver.object_created (ACTION (', @act, N') WHERE (', @where, N')), ',
+                    N'ADD EVENT sqlserver.object_altered (ACTION (', @act, N') WHERE (', @where,
+                        CASE WHEN @skip_ix = 1 THEN N' AND [object_type] <> (22601)' ELSE N'' END, N')), ',
+                    N'ADD EVENT sqlserver.object_deleted (ACTION (', @act, N') WHERE (', @where, N')) ',
+                    N'ADD TARGET package0.ring_buffer (SET max_memory = (4096), max_events_limit = (5000)) ',
+                    N'WITH (MAX_MEMORY = 4096 KB, EVENT_RETENTION_MODE = ALLOW_SINGLE_EVENT_LOSS, ',
+                    N'MAX_DISPATCH_LATENCY = 5 SECONDS, STARTUP_STATE = ON);');
+                EXEC sys.sp_executesql @sql;
+            END;
+            IF NOT EXISTS (SELECT 1 FROM sys.dm_xe_sessions WHERE name = N'MON_DDL')
+                EXEC sys.sp_executesql N'ALTER EVENT SESSION [MON_DDL] ON SERVER STATE = START;';
+            SET @Source = 'XE';
+            RETURN;
+        END TRY
+        BEGIN CATCH
+            SET @Note = LEFT(CONCAT(N'Extended Events not available (', ERROR_MESSAGE(), N')'), 400);
+            IF @mode = 'XE'
+            BEGIN
+                SET @Source = 'NONE';
+                RETURN;
+            END;
+        END CATCH;
+    END;
+
+    /* TRACE (or AUTO fallback): the default trace must exist and be readable */
+    BEGIN TRY
+        IF EXISTS (SELECT 1 FROM sys.traces WHERE is_default = 1 AND status = 1)
+        BEGIN
+            DECLARE @probe int, @tpath nvarchar(260) = (SELECT TOP (1) path FROM sys.traces WHERE is_default = 1);
+            SELECT TOP (1) @probe = g.EventClass FROM sys.fn_trace_gettable(@tpath, 1) AS g;
+            SET @Source = 'TRACE';
+        END
+        ELSE
+            SELECT @Source = 'NONE', @Note = CONCAT(@Note + N'; ', N'the default trace is off');
+    END TRY
+    BEGIN CATCH
+        SELECT @Source = 'NONE', @Note = LEFT(CONCAT(@Note + N'; ', N'default trace not readable (', ERROR_MESSAGE(), N')'), 400);
+    END CATCH;
+END;
+GO
+
+CREATE OR ALTER PROCEDURE mon.usp_CollectDdlEvents
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT OFF;
+    SET DEADLOCK_PRIORITY LOW;
+    DECLARE @started datetime2(3) = SYSUTCDATETIME(), @src varchar(10), @note nvarchar(400),
+            @skip_ix bit = ISNULL(mon.fn_SettingInt('ddl_ignore_index_maintenance'), 1),
+            @since datetime2(3);
+
+    BEGIN TRY
+        EXEC mon.usp_EnsureDdlCapture @Source = @src OUTPUT, @Note = @note OUTPUT;   /* self-healing: re-create / restart */
+        IF @src = 'OFF'
+        BEGIN
+            DELETE mon.ComponentStatus WHERE component_name = 'DDL_CAPTURE';
+            RETURN;
+        END;
+        IF @src = 'NONE'
+        BEGIN
+            EXEC mon.usp_SetComponentStatus 'DDL_CAPTURE', 0, @started, 50000, @note;
+            RETURN;
+        END;
+
+        SET @since = DATEADD(MINUTE, -10, ISNULL((SELECT MAX(event_utc) FROM mon.DdlEvent WHERE source = @src), '19000101'));
+
+        CREATE TABLE #E (event_utc datetime2(3), action varchar(10), object_type nvarchar(60), database_name sysname NULL,
+                         object_name nvarchar(256) NULL, login_name nvarchar(256) NULL, host_name nvarchar(256) NULL,
+                         app_name nvarchar(256) NULL, sql_text nvarchar(4000) NULL);
+
+        IF @src = 'XE'
+        BEGIN
+            DECLARE @x xml;
+            SELECT @x = TRY_CONVERT(xml, t.target_data)
+            FROM sys.dm_xe_sessions AS s
+            JOIN sys.dm_xe_session_targets AS t ON t.event_session_address = s.address
+            WHERE s.name = N'MON_DDL' AND t.target_name = N'ring_buffer';
+
+            INSERT #E(event_utc, action, object_type, database_name, object_name, login_name, host_name, app_name, sql_text)
+            SELECT e.utc,
+                   CASE e.ev WHEN N'object_created' THEN 'CREATE' WHEN N'object_altered' THEN 'ALTER' ELSE 'DROP' END,
+                   COALESCE(mon.fn_DdlObjectType(e.otype), e.otype_text),
+                   COALESCE(e.dbname, DB_NAME(e.dbid)), e.oname, e.login, e.host, e.app, LEFT(e.stmt, 4000)
+            FROM (SELECT n.value(N'@name', N'nvarchar(60)') AS ev,
+                         n.value(N'@timestamp', N'datetime2(3)') AS utc,
+                         n.value(N'(data[@name="object_type"]/value)[1]', N'int') AS otype,
+                         n.value(N'(data[@name="object_type"]/text)[1]', N'nvarchar(60)') AS otype_text,
+                         n.value(N'(data[@name="database_id"]/value)[1]', N'int') AS dbid,
+                         n.value(N'(action[@name="database_name"]/value)[1]', N'sysname') AS dbname,
+                         n.value(N'(data[@name="object_name"]/value)[1]', N'nvarchar(256)') AS oname,
+                         n.value(N'(action[@name="server_principal_name"]/value)[1]', N'nvarchar(256)') AS login,
+                         n.value(N'(action[@name="client_hostname"]/value)[1]', N'nvarchar(256)') AS host,
+                         n.value(N'(action[@name="client_app_name"]/value)[1]', N'nvarchar(256)') AS app,
+                         n.value(N'(action[@name="sql_text"]/value)[1]', N'nvarchar(max)') AS stmt
+                  FROM @x.nodes(N'/RingBufferTarget/event') AS q(n)) AS e
+            WHERE e.utc >= @since;
+        END
+        ELSE
+        BEGIN
+            DECLARE @path nvarchar(260) = (SELECT TOP (1) path FROM sys.traces WHERE is_default = 1),
+                    @offset_min int = DATEDIFF(MINUTE, GETDATE(), GETUTCDATE()), @base nvarchar(260);
+            /* <folder>\log.trc reads every rollover file still on disk (log_NNN.trc); fall back to the current file */
+            SET @base = CONCAT(LEFT(@path, LEN(@path) - CHARINDEX(N'\', REVERSE(@path)) + 1), N'log.trc');
+            BEGIN TRY
+                SELECT TOP (1) @offset_min = @offset_min FROM sys.fn_trace_gettable(@base, DEFAULT);
+                SET @path = @base;
+            END TRY
+            BEGIN CATCH
+            END CATCH;
+            INSERT #E(event_utc, action, object_type, database_name, object_name, login_name, host_name, app_name, sql_text)
+            SELECT DATEADD(MINUTE, @offset_min, g.StartTime),
+                   CASE g.EventClass WHEN 46 THEN 'CREATE' WHEN 164 THEN 'ALTER' ELSE 'DROP' END,
+                   mon.fn_DdlObjectType(g.ObjectType), g.DatabaseName,
+                   CONCAT(g.ObjectName, N''), g.LoginName, g.HostName, g.ApplicationName, NULL
+            FROM sys.fn_trace_gettable(@path, DEFAULT) AS g
+            WHERE g.EventClass IN (46, 47, 164)
+              AND g.EventSubClass = 1                 /* commit */
+              AND ISNULL(g.DatabaseID, 0) <> 2
+              AND ISNULL(g.ObjectType, 0) <> 21587
+              AND DATEADD(MINUTE, @offset_min, g.StartTime) >= @since;
+            IF @skip_ix = 1
+                DELETE #E WHERE action = 'ALTER' AND object_type = N'INDEX';
+        END;
+
+        /* index maintenance noise (Ola / maintenance plans) when the session was created before the setting changed */
+        IF @skip_ix = 1
+            DELETE #E WHERE action = 'ALTER' AND object_type = N'INDEX'
+                       AND (sql_text IS NULL OR sql_text LIKE N'%REBUILD%' OR sql_text LIKE N'%REORGANIZE%');
+
+        INSERT mon.DdlEvent(event_utc, action, object_type, database_name, object_name, login_name, host_name, app_name, sql_text, source, event_hash)
+        SELECT event_utc, action, object_type, database_name, NULLIF(object_name, N''), login_name, host_name, app_name, sql_text, @src,
+               HASHBYTES('SHA2_256', CONCAT(CONVERT(nvarchar(30), event_utc, 126), N'|', action, N'|', database_name, N'|',
+                                            object_name, N'|', login_name, N'|', LEFT(sql_text, 1000)))
+        FROM #E;
+
+        EXEC mon.usp_SetComponentStatus 'DDL_CAPTURE', 1, @started;
+    END TRY
+    BEGIN CATCH
+        DECLARE @en int = ERROR_NUMBER(), @em nvarchar(2000) = ERROR_MESSAGE();
+        EXEC mon.usp_SetComponentStatus 'DDL_CAPTURE', 0, @started, @en, @em;
+    END CATCH;
+END;
+GO
+
+/* Who changed what: newest first, times in display_time_zone. */
+CREATE OR ALTER PROCEDURE mon.usp_ShowDdlEvents
+    @Hours    int = 168,
+    @Database sysname = NULL,
+    @Login    nvarchar(256) = NULL,
+    @Top      int = 2000
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @tz nvarchar(100) = ISNULL(mon.fn_Setting('display_time_zone'), N'Eastern Standard Time'),
+            @cut datetime2(3) = DATEADD(HOUR, -ABS(ISNULL(@Hours, 168)), SYSUTCDATETIME());
+    SELECT TOP (ISNULL(@Top, 2000))
+           CONVERT(varchar(19), mon.fn_UtcToLocal(e.event_utc, @tz), 120) AS [when],
+           e.action, e.object_type, e.database_name, e.object_name, e.login_name, e.host_name, e.app_name,
+           e.sql_text, e.source
+    FROM mon.DdlEvent AS e
+    WHERE e.event_utc >= @cut
+      AND (@Database IS NULL OR e.database_name = @Database)
+      AND (@Login IS NULL OR e.login_name LIKE @Login)
+    ORDER BY e.event_utc DESC, e.ddl_event_id DESC;
+
+    /* summary: who / where / how many */
+    SELECT e.database_name, e.login_name, COUNT(*) AS changes,
+           SUM(CASE WHEN e.action = 'CREATE' THEN 1 ELSE 0 END) AS creates,
+           SUM(CASE WHEN e.action = 'ALTER' THEN 1 ELSE 0 END) AS alters,
+           SUM(CASE WHEN e.action = 'DROP' THEN 1 ELSE 0 END) AS drops,
+           CONVERT(varchar(19), mon.fn_UtcToLocal(MAX(e.event_utc), @tz), 120) AS last_change
+    FROM mon.DdlEvent AS e
+    WHERE e.event_utc >= @cut
+      AND (@Database IS NULL OR e.database_name = @Database)
+      AND (@Login IS NULL OR e.login_name LIKE @Login)
+    GROUP BY e.database_name, e.login_name
+    ORDER BY changes DESC;
+END;
+GO
+
+/* start capturing right away (the engine keeps it running) */
+BEGIN TRY
+    DECLARE @ddl_src varchar(10), @ddl_note nvarchar(400);
+    EXEC mon.usp_EnsureDdlCapture @Source = @ddl_src OUTPUT, @Note = @ddl_note OUTPUT;
+    PRINT CONCAT(N'DDL change tracking: ', @ddl_src, CASE WHEN @ddl_note IS NOT NULL THEN CONCAT(N' (', @ddl_note, N')') ELSE N'' END, N'.');
+END TRY
+BEGIN CATCH
+    PRINT CONCAT(N'DDL change tracking not started: ', ERROR_MESSAGE());
+END CATCH;
 GO
 
 /* =============================================================================
@@ -7924,6 +8220,7 @@ BEGIN
                 IF @read_elog = 1 SET @next_elog = DATEADD(MINUTE, @elog_m, SYSUTCDATETIME());
                 EXEC mon.usp_CollectPerf;
                 EXEC mon.usp_CollectTempdb;          /* [5.8] tempdb / version store / RCSI */
+                EXEC mon.usp_CollectDdlEvents;       /* [5.12] DDL change tracking (logs its own errors) */
                 EXEC mon.usp_EvaluateIssues @Scope = 'ALL';
                 EXEC mon.usp_SendAlerts;
                 EXEC mon.usp_SetComponentStatus 'ENGINE_CYCLE', 1, @cycle_start;
@@ -8023,6 +8320,9 @@ BEGIN
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.RdsTask           WHERE last_collected_utc < @kcut; SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.TlogBackup        WHERE backup_file_time_utc < @kcut; SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.Notification      WHERE created_utc < @mcut;       SET @n = @@ROWCOUNT; END;
+        /* [5.12] DDL history (retention_ddl_days, default 400) and self-heal log */
+        SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.DdlEvent WHERE event_utc < DATEADD(DAY, -ISNULL(mon.fn_SettingInt('retention_ddl_days'), 400), SYSUTCDATETIME()); SET @n = @@ROWCOUNT; END;
+        SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.SelfHealLog   WHERE action_utc < @mcut;        SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.EngineRun         WHERE started_utc < @mcut;       SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.IssueMute         WHERE until_utc < @cut;         SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.OlaCommand        WHERE start_utc < @kcut;         SET @n = @@ROWCOUNT; END;
@@ -8057,6 +8357,7 @@ AS
 BEGIN
     SET NOCOUNT ON;
     BEGIN TRY EXEC mon.usp_SnapshotBackupInventory;            END TRY BEGIN CATCH END CATCH;
+    BEGIN TRY EXEC mon.usp_SelfHeal @Fix = 1, @Quiet = 1;      END TRY BEGIN CATCH END CATCH;   /* [5.12] restart what stopped */
     BEGIN TRY EXEC mon.usp_EvaluateIssues @Scope = 'WATCHDOG'; END TRY BEGIN CATCH END CATCH;
     BEGIN TRY EXEC mon.usp_SendAlerts;                         END TRY BEGIN CATCH END CATCH;
     BEGIN TRY EXEC mon.usp_RunScheduledEmails;                 END TRY BEGIN CATCH END CATCH;   /* [5.6] summary + full report schedule */
@@ -8330,6 +8631,186 @@ GO
         -- DROP SCHEMA mon;
 ================================================================================
 */
+/* =============================================================================
+   SECTION 13b  -  SELF-HEALING  [5.12]
+   mon.usp_SelfHeal checks the moving parts of OPS.mon and repairs what is safe to repair:
+     * MON - Engine / MON - Digest & Watchdog job disabled      -> enabled again (unless engine_enabled = 0)
+     * engine heartbeat stale (job not looping)                -> MON - Engine started
+     * DDL capture session MON_DDL missing / stopped           -> re-created / started
+     * Database Mail queue stopped                             -> sysmail_start_sp
+   It only REPORTS what needs a person (failed install, engine paused on purpose, mail failures,
+   collectors that keep failing). Runs every hour from MON - Digest & Watchdog; MON Editor calls it
+   from the Doctor (@Fix = 0 = diagnose only). Every repair is written to mon.SelfHealLog.
+   ============================================================================= */
+
+IF OBJECT_ID(N'mon.SelfHealLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE mon.SelfHealLog
+    (
+        self_heal_id  bigint         IDENTITY(1,1) NOT NULL CONSTRAINT PK_mon_SelfHealLog PRIMARY KEY,
+        action_utc    datetime2(0)   NOT NULL CONSTRAINT DF_mon_SHL_Utc DEFAULT SYSUTCDATETIME(),
+        check_name    varchar(40)    NOT NULL,
+        action        nvarchar(400)  NOT NULL,
+        succeeded     bit            NOT NULL,
+        detail        nvarchar(2000) NULL,
+        done_by       sysname        NOT NULL CONSTRAINT DF_mon_SHL_By DEFAULT ORIGINAL_LOGIN()
+    );
+END;
+GO
+
+CREATE OR ALTER PROCEDURE mon.usp_SelfHeal
+    @Fix   bit = 1,          /* 0 = diagnose only */
+    @Quiet bit = 0           /* 1 = no result set (watchdog) */
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT OFF;
+    DECLARE @R TABLE (seq int IDENTITY(1,1), check_name varchar(40), status varchar(10), detail nvarchar(2000), hint nvarchar(1000));
+    DECLARE @engine_on bit = ISNULL(mon.fn_SettingInt('engine_enabled'), 1),
+            @stale int = ISNULL(mon.fn_SettingInt('collector_stale_minutes'), 15),
+            @beat datetime2(3), @job sysname, @en tinyint, @running bit, @msg nvarchar(2000),
+            @src varchar(10), @note nvarchar(400), @last_status varchar(20), @last_ver varchar(20);
+
+    /* 1. the two Agent jobs */
+    DECLARE j CURSOR LOCAL FAST_FORWARD FOR SELECT n FROM (VALUES (N'MON - Engine'), (N'MON - Digest & Watchdog')) AS v(n);
+    OPEN j; FETCH NEXT FROM j INTO @job;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SET @en = NULL;
+        SELECT @en = enabled FROM msdb.dbo.sysjobs WHERE name = @job;
+        IF @en IS NULL
+            INSERT @R(check_name, status, detail, hint) VALUES ('JOB', 'ERROR', CONCAT(@job, N' does not exist'), N'Run the installer (MON Editor: Doctor > Install / upgrade).');
+        ELSE IF @en = 1
+            INSERT @R(check_name, status, detail) VALUES ('JOB', 'OK', CONCAT(@job, N' enabled'));
+        ELSE IF @engine_on = 0 AND @job = N'MON - Engine'
+            INSERT @R(check_name, status, detail, hint) VALUES ('JOB', 'WARN', CONCAT(@job, N' disabled (engine paused: engine_enabled = 0)'), N'Resume the engine.');
+        ELSE IF @Fix = 1
+        BEGIN
+            BEGIN TRY
+                EXEC msdb.dbo.sp_update_job @job_name = @job, @enabled = 1;
+                INSERT @R(check_name, status, detail) VALUES ('JOB', 'FIXED', CONCAT(@job, N' was disabled - enabled again'));
+                INSERT mon.SelfHealLog(check_name, action, succeeded) VALUES ('JOB', CONCAT(N'enabled ', @job), 1);
+            END TRY
+            BEGIN CATCH
+                SET @msg = ERROR_MESSAGE();
+                INSERT @R(check_name, status, detail) VALUES ('JOB', 'ERROR', CONCAT(@job, N' disabled; enable failed: ', @msg));
+                INSERT mon.SelfHealLog(check_name, action, succeeded, detail) VALUES ('JOB', CONCAT(N'enable ', @job), 0, @msg);
+            END CATCH;
+        END
+        ELSE
+            INSERT @R(check_name, status, detail, hint) VALUES ('JOB', 'ERROR', CONCAT(@job, N' is disabled'), N'Fix enables it.');
+        FETCH NEXT FROM j INTO @job;
+    END;
+    CLOSE j; DEALLOCATE j;
+
+    /* 2. engine heartbeat */
+    SELECT TOP (1) @beat = last_heartbeat_utc FROM mon.EngineRun ORDER BY engine_run_id DESC;
+    IF @engine_on = 0
+        INSERT @R(check_name, status, detail, hint) VALUES ('ENGINE', 'WARN', N'Engine paused (engine_enabled = 0): no checks, no alerts.',
+                   N'Resume it when the last install passed its self-test (MON Editor: Doctor > Resume engine).');
+    ELSE IF @beat IS NOT NULL AND @beat >= DATEADD(MINUTE, -@stale, SYSUTCDATETIME())
+        INSERT @R(check_name, status, detail) VALUES ('ENGINE', 'OK', CONCAT(N'heartbeat ', DATEDIFF(SECOND, @beat, SYSUTCDATETIME()), N' s ago'));
+    ELSE
+    BEGIN
+        SET @running = CASE WHEN EXISTS (SELECT 1 FROM msdb.dbo.sysjobs AS jj JOIN msdb.dbo.sysjobactivity AS a ON a.job_id = jj.job_id
+                                         WHERE jj.name = N'MON - Engine' AND a.start_execution_date >= DATEADD(HOUR, -2, GETDATE())
+                                           AND a.stop_execution_date IS NULL) THEN 1 ELSE 0 END;
+        IF @Fix = 1 AND @running = 0
+        BEGIN
+            BEGIN TRY
+                EXEC msdb.dbo.sp_start_job @job_name = N'MON - Engine';
+                INSERT @R(check_name, status, detail) VALUES ('ENGINE', 'FIXED', CONCAT(N'no heartbeat since ', ISNULL(CONVERT(varchar(19), @beat, 120), 'never'), N' UTC - MON - Engine started'));
+                INSERT mon.SelfHealLog(check_name, action, succeeded) VALUES ('ENGINE', N'started MON - Engine (stale heartbeat)', 1);
+            END TRY
+            BEGIN CATCH
+                SET @msg = ERROR_MESSAGE();
+                INSERT @R(check_name, status, detail) VALUES ('ENGINE', 'ERROR', CONCAT(N'stale heartbeat; start failed: ', @msg));
+                INSERT mon.SelfHealLog(check_name, action, succeeded, detail) VALUES ('ENGINE', N'start MON - Engine', 0, @msg);
+            END CATCH;
+        END
+        ELSE
+            INSERT @R(check_name, status, detail, hint) VALUES ('ENGINE', 'ERROR',
+                   CONCAT(N'no heartbeat since ', ISNULL(CONVERT(varchar(19), @beat, 120), 'never'), N' UTC', CASE WHEN @running = 1 THEN N' although the job is running (blocked?)' ELSE N'' END),
+                   N'Fix starts MON - Engine; check the job history if it keeps stopping.');
+    END;
+
+    /* 3. last install */
+    SELECT TOP (1) @last_status = status, @last_ver = version FROM mon.ReleaseHistory ORDER BY release_id DESC;
+    IF @last_status = 'FAILED'
+        INSERT @R(check_name, status, detail, hint) VALUES ('INSTALL', 'ERROR', CONCAT(N'last install ', @last_ver, N' FAILED its self-test'),
+                   N'See the self-test errors (MON Editor: Doctor); usually the Database Mail profile. Fix it and re-run the installer.');
+    ELSE IF @last_status = 'INSTALLING'
+        INSERT @R(check_name, status, detail) VALUES ('INSTALL', 'WARN', CONCAT(N'install ', @last_ver, N' is running or was interrupted'));
+    ELSE
+        INSERT @R(check_name, status, detail) VALUES ('INSTALL', 'OK', CONCAT(N'OPS.mon ', @last_ver, N' ', @last_status));
+
+    /* 4. DDL capture */
+    IF OBJECT_ID(N'mon.usp_EnsureDdlCapture', N'P') IS NOT NULL
+    BEGIN
+        DECLARE @was_running bit = CASE WHEN EXISTS (SELECT 1 FROM sys.dm_xe_sessions WHERE name = N'MON_DDL') THEN 1 ELSE 0 END;
+        IF @Fix = 1
+        BEGIN
+            BEGIN TRY
+                EXEC mon.usp_EnsureDdlCapture @Source = @src OUTPUT, @Note = @note OUTPUT;
+            END TRY
+            BEGIN CATCH
+                SELECT @src = 'NONE', @note = ERROR_MESSAGE();
+            END CATCH;
+            IF @src = 'XE' AND @was_running = 0
+            BEGIN
+                INSERT @R(check_name, status, detail) VALUES ('DDL', 'FIXED', N'DDL session MON_DDL was not running - started');
+                INSERT mon.SelfHealLog(check_name, action, succeeded) VALUES ('DDL', N'started XE session MON_DDL', 1);
+            END
+            ELSE
+                INSERT @R(check_name, status, detail) VALUES ('DDL', CASE WHEN @src IN ('XE', 'TRACE', 'OFF') THEN 'OK' ELSE 'WARN' END,
+                       CONCAT(N'DDL tracking: ', @src, CASE WHEN @note IS NOT NULL THEN CONCAT(N' - ', @note) ELSE N'' END));
+        END
+        ELSE
+            INSERT @R(check_name, status, detail) VALUES ('DDL', CASE WHEN @was_running = 1 THEN 'OK' ELSE 'WARN' END,
+                   CASE WHEN @was_running = 1 THEN N'DDL session MON_DDL running' ELSE N'DDL session MON_DDL not running (or default-trace mode)' END);
+    END;
+
+    /* 5. Database Mail queue + failures */
+    BEGIN TRY
+        DECLARE @mail TABLE (status nvarchar(20));
+        INSERT @mail EXEC msdb.dbo.sysmail_help_status_sp;
+        IF EXISTS (SELECT 1 FROM @mail WHERE status = N'STOPPED')
+        BEGIN
+            IF @Fix = 1
+            BEGIN
+                EXEC msdb.dbo.sysmail_start_sp;
+                INSERT @R(check_name, status, detail) VALUES ('MAIL', 'FIXED', N'Database Mail was STOPPED - started');
+                INSERT mon.SelfHealLog(check_name, action, succeeded) VALUES ('MAIL', N'sysmail_start_sp', 1);
+            END
+            ELSE
+                INSERT @R(check_name, status, detail, hint) VALUES ('MAIL', 'ERROR', N'Database Mail is STOPPED', N'Fix starts it (sysmail_start_sp).');
+        END
+        ELSE
+            INSERT @R(check_name, status, detail) VALUES ('MAIL', 'OK', N'Database Mail started');
+    END TRY
+    BEGIN CATCH
+        INSERT @R(check_name, status, detail) VALUES ('MAIL', 'WARN', CONCAT(N'Database Mail status not readable: ', ERROR_MESSAGE()));
+    END CATCH;
+    BEGIN TRY
+        DECLARE @failed int = (SELECT COUNT(*) FROM msdb.dbo.sysmail_faileditems WHERE send_request_date >= DATEADD(DAY, -1, GETDATE()));
+        IF @failed > 0
+            INSERT @R(check_name, status, detail, hint) VALUES ('MAIL', 'WARN', CONCAT(@failed, N' mail(s) failed in the last 24 h'),
+                       N'msdb.dbo.sysmail_event_log has the SMTP error (credentials / server / port).');
+    END TRY
+    BEGIN CATCH
+    END CATCH;
+
+    /* 6. collectors that keep failing */
+    INSERT @R(check_name, status, detail, hint)
+    SELECT 'COLLECTOR', 'WARN', LEFT(CONCAT(component_name, N': ', consecutive_failures, N' failures - ', last_error_message), 2000),
+           N'Usually permissions or a dropped object; the message says which.'
+    FROM mon.ComponentStatus WHERE consecutive_failures >= 3;
+
+    IF @Quiet = 0
+        SELECT check_name, status, detail, hint FROM @R
+        ORDER BY CASE status WHEN 'ERROR' THEN 0 WHEN 'FIXED' THEN 1 WHEN 'WARN' THEN 2 ELSE 3 END, seq;
+END;
+GO
 
 /* =============================================================================
    SECTION 15  -  EMAIL STATISTICS + SELF-TEST + RELEASE GATE   [rev 5.4]
@@ -8483,7 +8964,8 @@ BEGIN
                  (N'mon.usp_ShowOlaLog'), (N'mon.usp_ShowEmailStats'),
                  (N'mon.usp_SendSummary'), (N'mon.usp_RunScheduledEmails'), (N'mon.usp_AckIssue'), (N'mon.usp_ResolveIssue'), (N'mon.usp_ShowDataRetention'),
                  (N'mon.TempdbSample'), (N'mon.TempdbDaily'), (N'mon.RcsiCutover'), (N'mon.usp_CollectTempdb'), (N'mon.usp_SnapshotTempdbDaily'),
-                 (N'mon.usp_SendTempdbReport'), (N'mon.usp_RunTempdbReport'), (N'mon.FileStatsRecent'), (N'mon.usp_SetRcsiCutover'), (N'mon.usp_ShowTempdb')) AS r(n);
+                 (N'mon.usp_SendTempdbReport'), (N'mon.usp_RunTempdbReport'), (N'mon.FileStatsRecent'), (N'mon.usp_SetRcsiCutover'), (N'mon.usp_ShowTempdb'),
+                 (N'mon.DdlEvent'), (N'mon.usp_CollectDdlEvents'), (N'mon.usp_ShowDdlEvents'), (N'mon.usp_EnsureDdlCapture'), (N'mon.SelfHealLog'), (N'mon.usp_SelfHeal')) AS r(n);
 
     /* 2. Every view in [mon] binds (cheap, no side effects) */
     DECLARE v CURSOR LOCAL FAST_FORWARD FOR
