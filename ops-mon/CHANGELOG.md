@@ -2,6 +2,11 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## MON Editor 1.2.0 — 2026-12-09 (no SQL change)
+- **Find servers:** finds every SQL Server RDS instance of your AWS account(s) and its login secret in Secrets Manager, and adds them to the Server list. Servers are named after their OPS.mon `server_label`. It also runs at start-up for the AWS accounts already in use, so new servers appear by themselves. Without `rds:DescribeDBInstances` it falls back to a Secrets Manager scan. Only secret names are stored, never values.
+- **No more "Your AWS SSO session has expired":** Connect and Find servers run `aws sso login` themselves when the sign-in expired (one click in the browser), then retry. No password is ever typed into MON Editor.
+- 33 automated tests (moto: RDS + Secrets Manager discovery, SSO retry, merge into the server list).
+
 ## 5.11.2 — 2026-12-07
 - Includes the 5.11.1 fix (Msg 102). If an install printed `Msg 102 … near '^'`, run this installer once.
 - Fix: the tempdb check mail said "2 things need attention" but listed only one, and the subject named only one. It now lists every finding.
