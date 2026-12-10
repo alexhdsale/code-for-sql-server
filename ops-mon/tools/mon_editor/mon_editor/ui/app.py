@@ -483,7 +483,7 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(w)
         v.setContentsMargins(6, 6, 6, 6)
         row = QHBoxLayout()
-        for text, fn in (("Diagnose / runbook", self._diagnose), ("Acknowledge ...", self._ack), ("Un-acknowledge", self._unack),
+        for text, fn in (("Diagnose / runbook", self._diagnose), ("Copy diagnose command", self._copy_diag), ("Acknowledge ...", self._ack), ("Un-acknowledge", self._unack),
                          ("Mute ...", self._mute), ("Resolve ...", self._resolve)):
             btn = QPushButton(text)
             btn.clicked.connect(fn)
@@ -499,6 +499,7 @@ class MainWindow(QMainWindow):
         self.t_issues = make_table(read_only=True)
         self.t_issues.setModel(self.px_issues)
         self.t_issues.selectionModel().selectionChanged.connect(self._issue_selected)
+        self.t_issues.doubleClicked.connect(lambda _i: self._diagnose())       # [2.5] double-click = diagnose
         self.issue_detail = QPlainTextEdit()
         self.issue_detail.setReadOnly(True)
         self.issue_detail.setPlaceholderText("Select an issue to see its detail.")
@@ -786,6 +787,9 @@ class MainWindow(QMainWindow):
             self.set_status(f"Connected to {label} as {repo.connector.login_name} ({src}).")
         self._load_editable()
         self.refresh(force=True)
+        if getattr(self, "pending_diagnose", None):        # [2.5] opened from a mail link
+            issue, self.pending_diagnose = self.pending_diagnose, None
+            QTimer.singleShot(300, lambda: self.p_runbooks.diagnose_issue(issue))
         if self.cfg.auto_fix:
             QTimer.singleShot(800, lambda: self.p_doctor.run(fix=True, auto=True))
         else:
@@ -805,7 +809,7 @@ class MainWindow(QMainWindow):
     # ==========================================================================================
     #  [1.2] Find servers (AWS RDS + Secrets Manager)
     # ==========================================================================================
-    def find_servers(self, silent: bool = False, on_done=None) -> None:
+    def find_servers(self, silent: bool = False, on_done=None, allow_login: bool = False, on_result=None) -> None:
         sources = self.cfg.aws_sources()
         base = self._sso_base_profile()
         if not sources and not base:
@@ -821,7 +825,7 @@ class MainWindow(QMainWindow):
                 return
             sources = [(prof, "us-east-1")]
         # start-up search never opens a browser; a button press may (expired AWS sign-in)
-        secrets = SecretProvider(auto_sso_login=False) if silent else self.secrets
+        secrets = SecretProvider(auto_sso_login=False) if silent and not allow_login else self.secrets
         skip = {p.rds_instance for p in self.cfg.profiles if p.rds_instance and not p.discovered}
         self.b_find.setEnabled(False)
         if not silent:
@@ -863,8 +867,12 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "MON - Find servers", "\n".join(lines))
             if on_done:
                 on_done()
+            if on_result:
+                on_result(res)
 
         def fail(err):
+            if on_result:
+                on_result({"servers": [], "errors": [err.splitlines()[0]], "sources": sources, "accounts": None})
             if not silent:
                 self._busy(False)
                 QMessageBox.warning(self, "MON - Find servers", err)
@@ -878,7 +886,7 @@ class MainWindow(QMainWindow):
             srcs = list(sources)
             if base:
                 try:
-                    accs = sync_accounts(base, login_fn=(_no_login if silent else sso_login))
+                    accs = sync_accounts(base, login_fn=(_no_login if silent and not allow_login else sso_login))
                     res["accounts"] = accs
                     for a in accs:
                         a.enabled = bool(known.get(a.account_id, {}).get("enabled", a.enabled))
@@ -1363,6 +1371,13 @@ class MainWindow(QMainWindow):
             self.refresh(force=True)
         self._run(fn, done, "Saving ...")
 
+    def _copy_diag(self) -> None:
+        r = self._selected_issue()
+        if r:
+            key = str(r["issue_key"]).replace("'", "''")
+            QApplication.clipboard().setText(f"EXEC OPS.mon.usp_Diagnose @IssueKey = N'{key}';")
+            self.set_status("Copied: EXEC OPS.mon.usp_Diagnose ... - paste it into SSMS.")
+
     def _diagnose(self) -> None:
         r = self._selected_issue()
         if r:
@@ -1408,11 +1423,24 @@ def main(argv: list[str] | None = None) -> int:
     app.setStyle("Fusion")
     app.setWindowIcon(app_icon())
     cfg = load_config()
+    from ..links import find_link, match_profile, register_protocol
+    register_protocol()                                   # [2.5] monedit:// links in OPS.mon mails
+    link = find_link(argv)
     w = MainWindow(cfg)
     w.show()
+    if link:
+        prof = match_profile(cfg, link.server)
+        if prof:
+            cfg.last_profile = prof.name
+            w.pending_diagnose = {"issue_key": link.key, "database_name": link.database}
+            w._fill_profiles()
+        else:
+            QTimer.singleShot(500, lambda: QMessageBox.information(
+                w, APP_NAME, f"Server '{link.server}' is not in your server list yet: press Find servers, then click the "
+                             f"link again.\n\nIssue: {link.key}"))
     QTimer.singleShot(0, lambda: w.set_status("Not connected. Pick a server and press Connect (Find servers adds all of them)."))
     QTimer.singleShot(1500, w.auto_discover)
     last = cfg.profile(cfg.last_profile) if cfg.last_profile else None
-    if last and last.auth != AUTH_SQL:
+    if last and (last.auth != AUTH_SQL or link):
         QTimer.singleShot(400, w.connect_server)          # [2.0] reconnect to the last server on start
     return app.exec()

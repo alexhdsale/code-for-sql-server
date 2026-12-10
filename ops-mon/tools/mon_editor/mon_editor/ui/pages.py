@@ -9,7 +9,7 @@ import datetime as dt
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont, QGuiApplication
+from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QTextBrowser, QVBoxLayout,
@@ -49,11 +49,37 @@ def _fit(t, w=420):
 # ==============================================================================================
 #  Emails: test buttons, preview, recipients, Database Mail setup
 # ==============================================================================================
+def make_resizable(dlg: QDialog, frac: float = 0.0) -> None:
+    """[2.5] Every dialog gets maximize / minimize buttons, a size grip, F11 = full screen, double-click title = maximize.
+    frac > 0 opens it at that share of the screen (big result windows)."""
+    dlg.setWindowFlags(Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint | Qt.WindowMinimizeButtonHint
+                       | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
+    dlg.setSizeGripEnabled(True)
+
+    def toggle():
+        if dlg.isFullScreen() or dlg.isMaximized():
+            dlg.showNormal()
+        else:
+            dlg.showMaximized()
+    dlg.toggle_full = toggle
+    QShortcut(QKeySequence("F11"), dlg, activated=toggle)
+    QShortcut(QKeySequence("Ctrl+M"), dlg, activated=toggle)
+    if frac:
+        scr = (dlg.screen() or QGuiApplication.primaryScreen()).availableGeometry()
+        dlg.resize(max(dlg.width(), int(scr.width() * frac)), max(dlg.height(), int(scr.height() * frac)))
+
+
+def add_full_button(dlg: QDialog, bb: QDialogButtonBox) -> None:
+    b = bb.addButton("Maximize (F11)", QDialogButtonBox.ActionRole)
+    b.clicked.connect(dlg.toggle_full)
+
+
 class PreviewDialog(QDialog):
     def __init__(self, subject: str, html_body: str, to: str, parent=None, can_send: bool = True):
         super().__init__(parent)
         self.setWindowTitle("MON - email preview")
         self.resize(980, 760)
+        make_resizable(self)
         v = QVBoxLayout(self)
         f = QFormLayout()
         self.e_to = QLineEdit(to)
@@ -80,6 +106,7 @@ class RecipientsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("MON - email recipients")
         self.resize(760, 520)
+        make_resizable(self)
         self.edits: dict[str, QPlainTextEdit] = {}
         v = QVBoxLayout(self)
         hint = QLabel("One address per line (or separated by ;). Empty Summary / tempdb lists use the Daily report list. "
@@ -131,6 +158,7 @@ class MailSetupDialog(QDialog):
         self.win = win
         self.setWindowTitle("MON - Database Mail setup")
         self.resize(900, 640)
+        make_resizable(self)
         v = QVBoxLayout(self)
         self.info = QLabel("Reading Database Mail ...")
         self.info.setWordWrap(True)
@@ -544,6 +572,7 @@ class InstallDialog(QDialog):
         self.win = win
         self.setWindowTitle("MON - install / upgrade OPS.mon")
         self.resize(1100, 760)
+        make_resizable(self, 0.85)
         v = QVBoxLayout(self)
         try:
             self.script = installer_text()
@@ -581,6 +610,9 @@ class InstallDialog(QDialog):
         self.out = SsmsOutput(win)
         v.addWidget(self.out, 1)
         bb = QDialogButtonBox(QDialogButtonBox.Close)
+        add_full_button(self, bb)
+        self.b_preview = bb.addButton("Hide script preview", QDialogButtonBox.ActionRole)
+        self.b_preview.clicked.connect(self._toggle_preview)
         b_save = bb.addButton("Save script ...", QDialogButtonBox.ActionRole)
         b_save.clicked.connect(self.save)
         self.b_run = bb.addButton("Install / upgrade now", QDialogButtonBox.ActionRole)
@@ -591,6 +623,11 @@ class InstallDialog(QDialog):
         v.addWidget(bb)
         self.succeeded = False
         self._preview()
+
+    def _toggle_preview(self) -> None:
+        vis = not self.preview.isVisible()
+        self.preview.setVisible(vis)
+        self.b_preview.setText("Hide script preview" if vis else "Show script preview")
 
     def _script(self) -> str:
         return set_new_server_label(self.script, self.e_label.text().strip()) if self.script else ""
@@ -1116,6 +1153,7 @@ class SecretDialog(QDialog):
         self.win, self.profile = win, profile
         self.setWindowTitle(f"MON - secret for {profile.name}")
         self.resize(760, 520)
+        make_resizable(self)
         v = QVBoxLayout(self)
         head = QLabel(f"<b>{profile.secret_id or '(no secret)'}</b> · AWS profile {profile.aws_profile or 'default'} · "
                       f"{profile.aws_region or 'default region'}")
@@ -1415,6 +1453,7 @@ class AccountsDialog(QDialog):
         self.search_now = False
         self.setWindowTitle("MON - AWS accounts")
         self.resize(820, 460)
+        make_resizable(self)
         v = QVBoxLayout(self)
         info = QLabel("Every AWS account your IAM Identity Center sign-in can open. MON Editor adds an AWS profile for each "
                       "(no 'aws configure sso' per account) and <b>Find servers</b> searches the ticked accounts for SQL "
@@ -1680,8 +1719,14 @@ class FleetPage(QWidget):
                              "(label = server name when a server has none yet)")
         self.b_up.clicked.connect(self.upgrade_selected)
         row.addWidget(self.b_up)
-        hint = QLabel("One row per saved server: open critical / warning issues, engine, OPS.mon version (and the newer one in "
-                      "this exe), heartbeat. Double-click a row to connect.")
+        self.cb_aws = QCheckBox("Search AWS accounts first (Prod / Stage / QA ...)")
+        self.cb_aws.setChecked(True)
+        self.cb_aws.setToolTip("Before checking, look in every AWS account of your sign-in for SQL Servers (RDS + Secrets "
+                               "Manager) and add new ones. If the AWS sign-in expired, a browser page opens: confirm it.")
+        row.addWidget(self.cb_aws)
+        hint = QLabel("One row per server: open critical / warning issues, engine, OPS.mon version (and the newer one in "
+                      "this exe), heartbeat. Servers found in AWS without a secret and accounts that failed are listed too. "
+                      "Double-click a row to connect.")
         hint.setObjectName("Muted")
         row.addWidget(hint, 1)
         v.addLayout(row)
@@ -1691,9 +1736,43 @@ class FleetPage(QWidget):
         v.addWidget(self.t, 1)
 
     def run(self) -> None:
+        win = self.win
+        if self.cb_aws.isChecked() and (win.cfg.aws_sources() or win._sso_base_profile()):
+            self.b_go.setEnabled(False)
+            win.set_status("Fleet: looking for SQL Servers in every AWS account (Prod / Stage / QA ...) ...")
+            win.find_servers(silent=True, allow_login=True, on_result=self._check)
+        else:
+            self._check(None)
+
+    @staticmethod
+    def aws_rows(res, cfg) -> list[list]:
+        """[2.5] Rows for what AWS showed but the server list cannot check: no secret found, failed accounts, empty accounts."""
+        if not res:
+            return []
+        rows = []
+        known = {(p.rds_instance or "").lower() for p in cfg.profiles}
+        for d in res.get("servers") or []:
+            if not d.ok and d.instance_id.lower() not in known:
+                rows.append([d.instance_id, cfg.environment_of(d.aws_profile) or d.aws_profile, "NO SECRET", None, None,
+                             None, "", None, None, f"found in AWS ({d.aws_profile} / {d.aws_region}) but no login secret: "
+                             f"{d.note or 'add one in Profiles...'}"])
+        for e in res.get("errors") or []:
+            rows.append(["(AWS account)", e.split(" / ")[0], "AWS ERROR", None, None, None, "", None, None, e[:300]])
+        found = {(d.aws_profile, d.aws_region) for d in res.get("servers") or []}
+        failed = {e.split(":")[0] for e in res.get("errors") or []}
+        for prof, region in res.get("sources") or []:
+            if (prof, region) not in found and f"{prof or 'default'} / {region}" not in failed:
+                rows.append(["(AWS account)", cfg.environment_of(prof) or prof, "NO SQL SERVERS", None, None, None, "",
+                             None, None, f"{prof} / {region}: no SQL Server RDS instance or SQL secret visible to this role "
+                             "(other region? EC2-hosted? role without rds:DescribeDBInstances / secretsmanager:ListSecrets?)"])
+        return rows
+
+    def _check(self, res) -> None:
         from concurrent.futures import ThreadPoolExecutor
+        extra = self.aws_rows(res, self.win.cfg)
         profiles = [ServerProfile(**vars(p)) for p in self.win.cfg.profiles]
-        if not profiles:
+        if not profiles and not extra:
+            self.b_go.setEnabled(True)
             return
         secrets = self.win.secrets
         new = installer_version()
@@ -1726,11 +1805,12 @@ class FleetPage(QWidget):
 
         def work():
             with ThreadPoolExecutor(max_workers=6) as ex:
-                return list(ex.map(one, profiles))
+                return list(ex.map(one, profiles)) + extra
 
         def done(rows):
             self.b_go.setEnabled(True)
-            order = {"CRITICAL": 0, "ERROR": 1, "ENGINE STALE": 2, "ENGINE PAUSED": 3, "WARNING": 4, "NOT INSTALLED": 5, "OK": 6}
+            order = {"CRITICAL": 0, "ERROR": 1, "ENGINE STALE": 2, "ENGINE PAUSED": 3, "WARNING": 4, "NOT INSTALLED": 5,
+                     "AWS ERROR": 6, "NO SECRET": 7, "NO SQL SERVERS": 8, "OK": 9}
             rows.sort(key=lambda r: (order.get(str(r[2]), 9), str(r[0])))
             self.m.load(ResultSet(["server", "account", "status", "critical", "warning", "ops_mon", "upgrade_to", "heartbeat",
                                    "dbs_monitored", "error"], rows))
@@ -1760,9 +1840,14 @@ class FleetPage(QWidget):
         dlg = QDialog(self)
         dlg.setWindowTitle("MON - upgrade servers")
         dlg.resize(1100, 720)
+        make_resizable(dlg, 0.85)
         lay = QVBoxLayout(dlg)
         out = SsmsOutput(self.win)
         lay.addWidget(out)
+        fb = QDialogButtonBox(QDialogButtonBox.Close)
+        add_full_button(dlg, fb)
+        fb.rejected.connect(dlg.close)
+        lay.addWidget(fb)
         out.show_text(f"Executing MON_Install.sql on {len(profs)} server(s) ...")
         dlg.show()
         jobs = []
