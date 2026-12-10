@@ -275,3 +275,30 @@ def test_not_installed_server_opens_doctor(qapp):
     goto(w, qapp, "Databases")
     assert "not installed" in w.status_text.text()
     w.close()
+
+
+def test_reports_and_config_drift_tabs(qapp, monkeypatch):
+    from mon_editor.ui import pages
+    w = make_window(qapp)
+    pump(qapp, 1.0)
+    goto(w, qapp, "Reports")
+    w.p_reports.show_report("blocking")
+    pump(qapp, 0.6)
+    assert "HEAD BLOCKER" in w.p_reports.view.toHtml() and "Blocking now" in w.p_reports.stamp.text()
+    w.p_reports.c_auto.setCurrentIndex(1)
+    assert w.p_reports.timer.isActive()
+    w.p_reports.show_report("digest")
+    pump(qapp, 0.6)
+    assert "report" in w.p_reports.view.toHtml()
+    shot(w, qapp, "editor_reports.png")
+    goto(w, qapp, "Config drift")
+    pump(qapp, 0.5)
+    assert w.p_drift.m.rowCount() == 1 and "1 drifted" in w.p_drift.count.text()
+    w.p_drift.t.selectRow(0)
+    monkeypatch.setattr(pages.QMessageBox, "question", lambda *a, **k: pages.QMessageBox.Yes)
+    w.p_drift.accept_selected()
+    pump(qapp, 0.6)
+    assert w.repo.accepted == ["FrontOffice"]
+    shot(w, qapp, "editor_drift.png")
+    w.p_reports.timer.stop()
+    w.close()

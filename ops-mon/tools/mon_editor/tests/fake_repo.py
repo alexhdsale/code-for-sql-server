@@ -208,3 +208,25 @@ class FakeRepo:
 
     def mail_xps(self):
         return 1
+
+    # -- [2.1] -------------------------------------------------------------------------------------
+    def config_drift(self, only_drift=False):
+        rows = [["FrontOffice", "recovery_model", "FULL", "SIMPLE", "DRIFT", "2026-10-01 08:00", "opsmon_admin",
+                 "2026-11-30 07:05", "CORP\\jsmith", "2026-11-30 07:01", "ALTER DATABASE FrontOffice SET RECOVERY SIMPLE"],
+                ["PSA", "page_verify", "CHECKSUM", "CHECKSUM", "OK", "2026-10-01 08:00", "opsmon_admin", None, None, None, None]]
+        if only_drift:
+            rows = [r for r in rows if r[4] == "DRIFT"]
+        return ResultSet(["database_name", "property_name", "baseline_value", "current_value", "status", "baseline_accepted",
+                          "accepted_by", "drift_seen", "last_alter_by", "last_alter_at", "last_alter_statement"], rows)
+
+    def accept_baseline(self, database):
+        self.accepted = getattr(self, "accepted", []) + [database]
+
+    def live_blocking(self):
+        return ResultSet(["session_id", "role", "blocked_by", "database_name", "wait_type", "wait_s", "status", "running_s",
+                          "open_tran", "login_name", "host_name", "program_name", "sql_text"], [
+            [254, "HEAD BLOCKER", None, "FrontOffice", None, None, "sleeping", 900, 1, "app_user", "WEB-03", ".Net SqlClient", "UPDATE dbo.Orders ..."],
+            [301, "BLOCKED", 254, "FrontOffice", "LCK_M_S", 312, "suspended", 312, 0, "report_user", "BI-01", "SSRS", "SELECT ... FROM dbo.Orders"]])
+
+    def live_activity(self):
+        return ResultSet(["session_id", "database_name", "status", "running_s", "sql_text"], [[132, "MARKET_DW", "running", 2040, "EXEC dbo.load"]])

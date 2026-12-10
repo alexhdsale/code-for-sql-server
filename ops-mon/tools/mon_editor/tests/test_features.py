@@ -92,3 +92,16 @@ def test_help_has_every_check_and_live_settings():
     sets = ResultSet(["setting_name", "setting_value", "category", "description"], [["blocking_alert_minutes", "10", "blocking", "x"]])
     h = build_help_html(cat, sets, "AB-PROD", "5.12.0")
     assert "head blocker" in h and "blocking_alert_minutes" in h and "IOLAT" in h and "AB-PROD" in h
+
+
+def test_reports_build_from_fake_repo():
+    from mon_editor.reports import REPORTS, build_report
+    from tests.fake_repo import FakeRepo
+    r = FakeRepo()
+    for d in REPORTS:
+        title, body = build_report(r, d.key, "MS-APP-PROD")
+        assert title and "<" in body, d.key
+    _, blk = build_report(r, "blocking", "MS-APP-PROD")
+    assert "HEAD BLOCKER" in blk and "Head blockers" in blk
+    _, dr = build_report(r, "drift", "MS-APP-PROD")
+    assert "SIMPLE" in dr and "Properties drifted" in dr
