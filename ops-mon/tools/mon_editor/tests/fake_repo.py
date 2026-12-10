@@ -21,6 +21,8 @@ class FakeRepo:
         self.connector = FakeConnector()
         self.settings_values = {"diff_backup_enabled": diff, "ola_enabled": ola}
         self.applied: list = []
+        self.sent: list = []
+        self.healed: list = []
 
     def close(self):
         pass
@@ -148,3 +150,61 @@ class FakeRepo:
     def ack_issue(self, *a, **k): pass
     def resolve_issue(self, *a, **k): pass
     def mute_issue(self, *a, **k): pass
+
+    # -- [2.0] -------------------------------------------------------------------------------------
+    def probe(self):
+        return {"database_name": "OPS", "server_name": "EC2AMAZ-JUGG48S", "login_name": "opsmon_admin", "has_ops_db": 1,
+                "has_release": 1, "has_setting": 1, "installed": True, "mon_version": "5.11.3", "last_version": "5.11.3",
+                "last_status": "COMPLETED"}
+
+    def self_heal(self, fix):
+        self.healed.append(fix)
+        return ResultSet(["check_name", "status", "detail", "hint"], [
+            ["JOB", "FIXED" if fix else "ERROR", "MON - Engine was disabled - enabled again" if fix else "MON - Engine is disabled", None],
+            ["ENGINE", "OK", "heartbeat 12 s ago", None],
+            ["MAIL", "OK", "Database Mail started", None]])
+
+    def self_heal_log(self):
+        return ResultSet(["when", "check_name", "action", "succeeded"], [["2026-11-30 10:02:00", "JOB", "enabled MON - Engine", True]])
+
+    def self_test(self):
+        return ResultSet(["check_name", "object_name", "result", "detail"], [["Required object", "mon.Setting", "OK", None]])
+
+    def resume_engine(self):
+        self.settings_values["engine_enabled"] = "1"
+
+    def ddl_events(self, hours=168, database="", login=""):
+        return [ResultSet(["when", "action", "object_type", "database_name", "object_name", "login_name", "host_name",
+                           "app_name", "sql_text", "source"], [
+            ["2026-11-30 09:12:01", "ALTER", "PROCEDURE", "FrontOffice", "dbo.usp_LoadOrders", "CORP\\jsmith", "DEV-PC-17",
+             "Microsoft SQL Server Management Studio", "ALTER PROCEDURE dbo.usp_LoadOrders AS ...", "XE"],
+            ["2026-11-30 08:40:44", "CREATE", "INDEX", "MIO_PARTY", "IX_Party_Name", "deploy_svc", "BUILD-01", "SqlPackage",
+             "CREATE INDEX IX_Party_Name ON dbo.Party(Name)", "XE"],
+            ["2026-11-29 18:02:10", "DROP", "TABLE", "MARKET_DW", "dbo.tmp_import", "etl_user", "ETL-02", "SSIS", "DROP TABLE dbo.tmp_import", "XE"]]),
+            ResultSet(["database_name", "login_name", "changes"], [["FrontOffice", "CORP\\jsmith", 1]])]
+
+    def ddl_status(self):
+        return {"mode": "AUTO", "xe_running": 1, "last_24h": 2, "consecutive_failures": 0}
+
+    def email_preview(self, sql):
+        if "usp_SendAlertsCore" in sql:
+            return [ResultSet(["preview"], [["(no pending alert changes - no mail would be sent)"]])]
+        return [ResultSet(["subject", "html_body", "body_kb"], [["[MS-APP-PROD] Daily report", "<html><b>report</b></html>", 3]])]
+
+    def send_mail(self, subject, html_body, recipients):
+        self.sent.append((subject, recipients))
+        return {"mailitem_id": 77, "profile_name": "Notifications"}
+
+    def mail_item(self, mid):
+        return {"mailitem_id": mid, "sent_status": "sent", "sent_date": NOW, "recipients": "dba@example.com", "last_log": None}
+
+    def set_settings(self, values):
+        self.settings_values.update(values)
+        return len(values)
+
+    def mail_profiles(self):
+        return ResultSet(["profile_name", "account_name", "email_address", "servername", "port", "enable_ssl", "username"],
+                         [["Notifications", "Notifications", "sql@example.com", "email-smtp.us-east-1.amazonaws.com", 587, True, "AKIA..."]])
+
+    def mail_xps(self):
+        return 1

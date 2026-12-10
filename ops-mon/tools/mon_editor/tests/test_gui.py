@@ -191,10 +191,87 @@ def test_find_servers_adds_all_prod_servers_without_prompts(qapp, monkeypatch):
 
     monkeypatch.setattr(appmod, "discover_all", fake_discover_all)
     w = make_window(qapp)
+    pump(qapp, 1.2)                                     # let the automatic Doctor finish first
     w.find_servers(silent=True)
     pump(qapp, 0.6)
     items = [w.c_server.itemText(i) for i in range(w.c_server.count())]
     assert items == ["AB-PROD", "MS-APP-PROD", "RDS-CS-MSSQL-PROD"]
     assert seen["auto_login"] is False                  # start-up search never opens a browser
     assert "2 new" in w.status_text.text()
+    w.close()
+
+
+def test_v2_tabs_email_doctor_ddl_deploy_help(qapp, monkeypatch):
+    """[2.0] new pages work end to end against the fake repository."""
+    from mon_editor.ui import pages
+    w = make_window(qapp)
+    titles = [w.tabs.tabText(i).split(" (")[0] for i in range(w.tabs.count())]
+    assert titles[-4:] == ["DDL changes", "Deploy SQL", "Doctor", "Help"]
+    pump(qapp, 1.2)                                    # auto Doctor on connect (auto_fix)
+    assert w.repo.healed and w.repo.healed[0] is True
+    assert "Doctor fixed" in w.status_text.text()
+
+    # test emails: sample alert, sent without preview, polled to SENT
+    goto(w, qapp, "Emails")
+    w.email_tools.k_preview.setChecked(False)
+    w.email_tools.e_to.setText("me@example.com")
+    w.email_tools.test("blocking")
+    pump(qapp, 0.8)
+    subj, to = w.repo.sent[-1]
+    assert subj.startswith("[TEST] [MS-APP-PROD] CRITICAL") and to == "me@example.com"
+    assert "SENT" in w.email_tools.status.text()
+    w.email_tools.test("digest")
+    pump(qapp, 0.8)
+    assert w.repo.sent[-1][0] == "[TEST] [MS-APP-PROD] Daily report"
+    shot(w, qapp, "editor_emails.png")
+
+    goto(w, qapp, "DDL changes")
+    pump(qapp, 0.5)
+    assert w.p_ddl.m.rowCount() == 3 and "Extended Events" in w.p_ddl.state.text()
+    w.p_ddl.t.selectRow(0)
+    pump(qapp)
+    assert "ALTER PROCEDURE" in w.p_ddl.detail.toPlainText()
+    shot(w, qapp, "editor_ddl.png")
+
+    goto(w, qapp, "Doctor")
+    pump(qapp, 0.5)
+    assert w.p_doctor.m.rowCount() >= 3
+    shot(w, qapp, "editor_doctor.png")
+
+    goto(w, qapp, "Settings")
+    w.c_cat.setCurrentIndex(w.c_cat.findData("__important__"))
+    pump(qapp)
+    assert 0 < w.px_set.rowCount() < w.m_set.rowCount()
+
+    goto(w, qapp, "Help")
+    assert "head blocker" in w.p_help.toHtml()
+
+    # deploy: two targets, fake connections
+    goto(w, qapp, "Deploy SQL")
+    w.cfg.profiles.append(ServerProfile(name="AB-PROD", host="ab", secret_id="/prod/ab"))
+    w.p_deploy.fill_targets()
+    w.p_deploy._check_all(True)
+    from tests.test_features import Conn
+    monkeypatch.setattr(pages.Connector, "connect", lambda self: Conn())
+    monkeypatch.setattr(pages.QMessageBox, "question", lambda *a, **k: pages.QMessageBox.Yes)
+    monkeypatch.setattr(pages.DeployPage, "_log", lambda *a, **k: None)
+    w.p_deploy.editor.setPlainText("SELECT @@SERVERNAME\nGO\nPRINT 'done'")
+    w.p_deploy.deploy()
+    pump(qapp, 0.8)
+    out = w.p_deploy.out.toPlainText()
+    assert "===== MS-APP-PROD" in out and "===== AB-PROD" in out and "2/2" in w.status_text.text()
+    shot(w, qapp, "editor_deploy.png")
+    w.close()
+
+
+def test_not_installed_server_opens_doctor(qapp):
+    w = make_window(qapp)
+    repo = FakeRepo()
+    probe = {**repo.probe(), "installed": False, "has_release": 0, "has_setting": 0}
+    w._connected(w.cfg.profiles[0], repo, {"not_installed": True, **probe})
+    pump(qapp)
+    assert appmod.TABS[w.tabs.currentIndex()] == "Doctor"
+    assert "not installed" in w.p_doctor.banner.text() and w.p_doctor.b_install.isEnabled()
+    goto(w, qapp, "Databases")
+    assert "not installed" in w.status_text.text()
     w.close()
