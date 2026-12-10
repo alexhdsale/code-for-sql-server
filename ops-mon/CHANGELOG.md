@@ -2,6 +2,14 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## MON Editor 2.0.0 + OPS.mon 5.12.0 — 2026-12-09
+**OPS.mon 5.12.0** (installer, safe over 5.11.x):
+- **DDL change tracking:** `mon.DdlEvent` — who created / altered / dropped what, where, when, from which host / application, with the statement. Source: Extended Events session `MON_DDL` (ring buffer, no files; tempdb, statistics and index maintenance excluded), or the default trace when XE is not allowed. Collected every engine cycle; `EXEC mon.usp_ShowDdlEvents @Hours, @Database, @Login`. Settings `ddl_capture` (AUTO / XE / TRACE / OFF), `ddl_ignore_index_maintenance`, `retention_ddl_days` (400).
+- **Self-healing:** `mon.usp_SelfHeal` runs hourly from *MON - Digest & Watchdog*: re-enables a disabled MON job, starts the engine when its heartbeat is stale, re-creates / starts `MON_DDL`, starts a stopped Database Mail; reports what needs a person (failed install, paused engine, mail failures, failing collectors). Every repair is logged in `mon.SelfHealLog`.
+- Uninstall also drops the `MON_DDL` session.
+
+**MON Editor 2.0.0:** test-email buttons for every mail type with preview and delivery tracking, recipients editor, Database Mail setup, **Doctor** (automatic fix on connect, install / upgrade OPS.mon from the exe — the installer is built in), **DDL changes** tab, **Deploy SQL** to one or many servers, **Help** for every check / counter / setting, **Secret...** (re-read after rotation, metadata, copy password), *Important* settings filter, reconnect to the last server on start.
+
 ## 5.11.3 — 2026-12-09
 - Fix: re-running the installer in the same SSMS window printed `There is already an object named '#MailProf'` and skipped the mail_profile check. No other change; safe to run over 5.11.2.
 - New server tip: the self-test fails with `Database Mail profile - Notifications: profile not found` when Database Mail is not set up on that instance. Create the profile (or point `mail_profile` at an existing one) and re-run.
