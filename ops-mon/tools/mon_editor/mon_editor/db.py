@@ -115,12 +115,13 @@ class Connector:
 
     def __init__(self, profile: ServerProfile, secrets: SecretProvider | None = None,
                  typed_password: str | None = None, connect_fn: Callable | None = None,
-                 drivers: Iterable[str] | None = None):
+                 drivers: Iterable[str] | None = None, login_timeout: int | None = None):
         self.profile = profile
         self.secrets = secrets or SecretProvider()
         self._typed_password = typed_password
         self._connect_fn = connect_fn
         self._drivers = drivers
+        self._login_timeout = login_timeout
         self.creds: SqlCredentials | None = None
         self.driver = ""
 
@@ -150,6 +151,8 @@ class Connector:
             except ImportError as exc:
                 raise DbError(f"pyodbc is not available: {exc}") from None
             connect = pyodbc.connect
+            if self._login_timeout:
+                connect = lambda c, autocommit: pyodbc.connect(c, autocommit=autocommit, timeout=self._login_timeout)  # noqa: E731
         try:
             return connect(cs, autocommit=True)
         except Exception as exc:

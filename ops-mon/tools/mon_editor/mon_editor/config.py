@@ -35,6 +35,8 @@ class ServerProfile:
     encrypt: bool = True
     trust_server_certificate: bool = True   # RDS certs are signed by the RDS CA, usually not in the Windows store
     odbc_driver: str = ""               # empty = newest installed "ODBC Driver nn for SQL Server"
+    rds_instance: str = ""              # [1.2] RDS DBInstanceIdentifier (set by "Find servers")
+    discovered: bool = False            # [1.2] added by "Find servers": renamed to its OPS.mon server_label
 
     @staticmethod
     def from_dict(d: dict) -> "ServerProfile":
@@ -55,6 +57,17 @@ class AppConfig:
     last_profile: str = ""
     theme: str = "light"                # light (as the PowerShell editor) | dark
     window_geometry: str = ""
+    auto_discover: bool = True          # [1.2] look for new SQL Servers in the known AWS accounts at start-up
+
+    def aws_sources(self) -> list[tuple[str, str]]:
+        """[1.2] Distinct (AWS profile, region) pairs of the Secrets Manager profiles = accounts to search."""
+        seen: list[tuple[str, str]] = []
+        for p in self.profiles:
+            if p.auth == AUTH_SECRET:
+                key = (p.aws_profile or "", p.aws_region or "us-east-1")
+                if key not in seen:
+                    seen.append(key)
+        return seen
 
     def profile(self, name: str) -> ServerProfile | None:
         return next((p for p in self.profiles if p.name == name), None)
@@ -89,6 +102,7 @@ def load_config(path: Path | None = None) -> AppConfig:
         last_profile=str(raw.get("last_profile", "")),
         theme=raw.get("theme") if raw.get("theme") in ("dark", "light") else "light",
         window_geometry=str(raw.get("window_geometry", "")),
+        auto_discover=bool(raw.get("auto_discover", True)),
     )
     return cfg
 
@@ -101,7 +115,58 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> None:
         "last_profile": cfg.last_profile,
         "theme": cfg.theme,
         "window_geometry": cfg.window_geometry,
+        "auto_discover": cfg.auto_discover,
     }
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     tmp.replace(path)
+
+
+def merge_discovered(cfg: AppConfig, servers, labels: dict | None = None) -> tuple[list[str], list[str]]:
+    """[1.2] Add / update profiles from "Find servers" (aws_secrets.DiscoveredServer). Never deletes a profile.
+
+    An existing profile is the same server when its RDS instance, endpoint or secret matches; it keeps its
+    name and settings and only gains what is missing. New servers are named after their OPS.mon server_label
+    (labels: instance_id -> label) or, without OPS.mon, after the RDS instance in capitals.
+    Returns (added names, updated names).
+    """
+    labels = labels or {}
+    added: list[str] = []
+    updated: list[str] = []
+    for d in servers:
+        if not getattr(d, "secret_id", ""):
+            continue
+        same = None
+        for p in cfg.profiles:
+            if ((p.rds_instance and p.rds_instance.lower() == d.instance_id.lower())
+                    or (p.host and d.host and p.host.lower() == d.host.lower())
+                    or (p.auth == AUTH_SECRET and p.secret_id == d.secret_id
+                        and (p.aws_profile or "") == (d.aws_profile or ""))):
+                same = p
+                break
+        if same:
+            before = (same.rds_instance, same.secret_id, same.host)
+            same.rds_instance = same.rds_instance or d.instance_id
+            if same.auth == AUTH_SECRET and not same.secret_id:
+                same.secret_id = d.secret_id
+            if same.discovered:
+                same.secret_id, same.port = d.secret_id, d.port or same.port
+                if not same.host:
+                    same.host = d.host
+                label = labels.get(d.instance_id)
+                if label and label != same.name and not cfg.profile(label):
+                    if cfg.last_profile == same.name:
+                        cfg.last_profile = label
+                    same.name = label
+            if (same.rds_instance, same.secret_id, same.host) != before:
+                updated.append(same.name)
+            continue
+        name = labels.get(d.instance_id) or d.instance_id.upper()
+        if cfg.profile(name):
+            name = f"{name} ({d.instance_id})"
+        cfg.profiles.append(ServerProfile(name=name, host=d.host, port=d.port or 1433, database="OPS",
+                                          auth=AUTH_SECRET, secret_id=d.secret_id, aws_region=d.aws_region,
+                                          aws_profile=d.aws_profile, rds_instance=d.instance_id, discovered=True))
+        added.append(name)
+    cfg.profiles.sort(key=lambda p: p.name.lower())
+    return added, updated
