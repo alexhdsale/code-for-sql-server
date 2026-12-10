@@ -307,12 +307,18 @@ BEGIN
                    mon.fn_Td(mon.fn_HtmlEncode(i.category), NULL),
                    mon.fn_Td(CONCAT(N'<b>', mon.fn_HtmlEncode(i.title), N'</b><br>',
                                     mon.fn_Small(REPLACE(mon.fn_OneLine(i.detail, CASE WHEN @brief = 1 THEN 400 ELSE 1200 END), N' | ', N'<br>')),
-                                    CASE WHEN @brief = 0 THEN CONCAT(N'<br>', mon.fn_Small(CONCAT(N'key: ', mon.fn_HtmlEncode(i.issue_key)))) END), mon.fn_SevLevel(a.severity)),
+                                    /* [5.13] what to do + where to get more data */
+                                    CASE WHEN rb.first_step IS NOT NULL THEN CONCAT(N'<br>', mon.fn_Small(CONCAT(N'&#9654; Next step: ', mon.fn_HtmlEncode(rb.first_step)))) END,
+                                    N'<br>', mon.fn_Small(CONCAT(N'More info: <code>EXEC OPS.mon.usp_Diagnose @IssueKey = N''',
+                                                                 mon.fn_HtmlEncode(REPLACE(i.issue_key, N'''', N'''''')), N''';</code>'))), mon.fn_SevLevel(a.severity)),
                    mon.fn_Td(mon.fn_HtmlEncode(ISNULL(i.database_name, N'-')), NULL),
                    mon.fn_Td(CONCAT(mon.fn_Nw(mon.fn_FmtLocal(i.first_seen_utc, @tz)), N'<br>',
                                     mon.fn_Small(CONCAT(N'open ', mon.fn_Duration(DATEDIFF(SECOND, i.first_seen_utc, @now))))), NULL),
                    N'</tr>')
             FROM #A AS a JOIN mon.Issue AS i ON i.issue_id = a.issue_id
+            OUTER APPLY (SELECT TOP (1) r.first_step FROM mon.CheckCatalog AS k JOIN mon.Runbook AS r ON r.check_code = k.check_code
+                         WHERE k.key_pattern IS NOT NULL AND i.issue_key LIKE k.key_pattern
+                         ORDER BY LEN(REPLACE(k.key_pattern, N'%', N'')) DESC) AS rb
             WHERE a.kind <> 'RESOLVED'
             ORDER BY mon.fn_SevRank(a.severity) DESC, a.change_utc DESC
             FOR XML PATH(''), TYPE
