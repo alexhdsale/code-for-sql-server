@@ -2,6 +2,12 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## OPS.mon 5.13.1 + MON Editor 2.5.0 — 2026-12-10
+- **Clickable diagnosis in every mail:** each issue in alert, digest (what changed + active issues) and summary mails has a **▶ Diagnose + runbook** link and the SSMS command `EXEC OPS.mon.usp_Diagnose @IssueKey = N'…';` next to it (`mon.fn_DiagnoseHtml`, `mon.fn_UrlEncode`).
+- MON Editor 2.5: registers `monedit://` for the current Windows user; a link opens the editor, connects to that server (by server label) and runs the diagnosis in the Runbooks tab. Issues tab: double-click = diagnose, **Copy diagnose command**.
+- MON Editor 2.5: install / upgrade and every other window can be **maximized** (maximize button, F11 / Ctrl+M, *Maximize* button, resize grip); the install window opens at 85 % of the screen and the script preview can be hidden.
+- MON Editor 2.5: **Fleet → Check all servers searches every AWS account first** (Prod / Stage / QA; sign-in page opens if expired) and adds new servers. Rows also show what AWS returned but cannot be checked: **NO SECRET** (instance found, no login secret), **AWS ERROR** (account / role failed), **NO SQL SERVERS** (nothing visible in that account / region).
+
 ## OPS.mon 5.13.0 + MON Editor 2.4.0 — 2026-12-10
 - **Runbooks** for every check (`mon.Runbook`: first step, steps, fix template; source `build/runbooks.py`, also [docs/OPS_mon_Runbooks.md](docs/OPS_mon_Runbooks.md)).
 - **`mon.usp_Diagnose @IssueKey / @Check / @Database`** — read-only live diagnosis of any warning or failure: the issue + its runbook, then the data for that check (blocking chain and open transactions, log space / VLFs / oldest transaction, backup history and RDS task status, top CPU / I/O statements, tempdb consumers, failed job steps, mail event log ...).
