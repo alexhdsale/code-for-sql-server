@@ -19,8 +19,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QPlainTextEdit, QPushButton, QSplitter, QTableView, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, MIN_MON_VERSION, __version__
-from ..aws_secrets import SecretProvider
-from ..config import AUTH_MODES, AUTH_SECRET, AUTH_SQL, AppConfig, ServerProfile, load_config, save_config
+from ..aws_secrets import SecretProvider, aws_profiles
+from ..config import (AUTH_MODES, AUTH_SECRET, AUTH_SQL, AppConfig, ServerProfile, load_config, merge_discovered,
+                      save_config)
+from ..discovery import discover_all
 from ..db import DB_BIT_COLUMNS, EDITABLE, ChangeSet, Connector, MonRepository, ResultSet, to_text
 from .connect_dialog import ConnectDialog
 from .models import EditableModel, FilterProxy, PillDelegate, ResultModel, run_task
@@ -218,6 +220,11 @@ class MainWindow(QMainWindow):
         b_prof.setToolTip("Edit saved servers: endpoint, port, database, AWS profile / region, ODBC driver")
         b_prof.clicked.connect(self.open_profiles)
         t.addWidget(b_prof)
+        self.b_find = QPushButton("Find servers")
+        self.b_find.setToolTip("Find every SQL Server (RDS) in your AWS accounts and its login secret; adds them to the "
+                               "server list. No passwords are asked or saved.")
+        self.b_find.clicked.connect(lambda: self.find_servers())
+        t.addWidget(self.b_find)
         self.b_theme = QPushButton("◐")
         self.b_theme.setObjectName("Flat")
         self.b_theme.setToolTip("Light / dark theme")
@@ -612,7 +619,8 @@ class MainWindow(QMainWindow):
             return
         pwd = self.e_pwd.text()
         self.b_connect.setEnabled(False)
-        self._busy(True, f"Connecting to {p.host or p.name} ...")
+        self._busy(True, f"Connecting to {p.host or p.name} ..."
+                         + (" (if your AWS sign-in expired, a browser page opens: confirm it)" if p.auth == AUTH_SECRET else ""))
         secrets = self.secrets
 
         def work():
@@ -648,6 +656,7 @@ class MainWindow(QMainWindow):
         self.loaded.clear()
         self._update_pending()
         label = summary.get("server_label") or profile.name
+        self._rename_to_label(profile, str(label))
         self.server_chip.setText(f"{label}  ·  {repo.connector.login_name}  ·  mon {summary.get('mon_version') or '?'}")
         self.server_chip.show()
         self.setWindowTitle(f"{APP_NAME} - {label}")
@@ -659,6 +668,86 @@ class MainWindow(QMainWindow):
             self.set_status(f"Connected to {label} as {repo.connector.login_name} ({src}).")
         self._load_editable()
         self.refresh(force=True)
+
+    def _rename_to_label(self, profile: ServerProfile, label: str) -> None:
+        """[1.2] A server added by Find servers takes its OPS.mon server_label as its name."""
+        saved = self.cfg.profile(profile.name)
+        if not saved or not saved.discovered or not label or label == saved.name or self.cfg.profile(label):
+            return
+        if self.cfg.last_profile == saved.name:
+            self.cfg.last_profile = label
+        saved.name = profile.name = label
+        self.save_config()
+        self._fill_profiles()
+
+    # ==========================================================================================
+    #  [1.2] Find servers (AWS RDS + Secrets Manager)
+    # ==========================================================================================
+    def find_servers(self, silent: bool = False, on_done=None) -> None:
+        sources = self.cfg.aws_sources()
+        if not sources:
+            if silent:
+                return
+            profs = aws_profiles()
+            if not profs:
+                QMessageBox.information(self, APP_NAME, "No AWS profile on this PC yet. In cmd run:\n  aws configure sso\n"
+                                        "(see the MON Editor README), then press Find servers again.")
+                return
+            prof, ok = QInputDialog.getItem(self, APP_NAME, "AWS profile (account) to search for SQL Servers:", profs, 0, False)
+            if not ok:
+                return
+            sources = [(prof, "us-east-1")]
+        # start-up search never opens a browser; a button press may (expired AWS sign-in)
+        secrets = SecretProvider(auto_sso_login=False) if silent else self.secrets
+        skip = {p.rds_instance for p in self.cfg.profiles if p.rds_instance and not p.discovered}
+        self.b_find.setEnabled(False)
+        if not silent:
+            self._busy(True, f"Looking for SQL Servers in {len(sources)} AWS account(s) ... "
+                             "(if your AWS sign-in expired, a browser page opens: confirm it)")
+        else:
+            self.set_status("Looking for new SQL Servers in your AWS accounts ...")
+
+        def done(res):
+            if not silent:
+                self._busy(False)
+            self.b_find.setEnabled(True)
+            servers, errors = res["servers"], res["errors"]
+            added, updated = merge_discovered(self.cfg, servers, res["labels"])
+            if added or updated:
+                self.save_config()
+                cur = self.c_server.currentData()
+                self._fill_profiles()
+                if cur and self.cfg.profile(cur):
+                    self.c_server.setCurrentIndex(self.c_server.findData(cur))
+            no_secret = [d.instance_id for d in servers if not d.ok]
+            msg = (f"Found {len(servers)} SQL Server(s): {len(added)} new, {len(updated)} updated"
+                   + (f", {len(no_secret)} without a readable secret" if no_secret else "")
+                   + (f"; {len(errors)} account(s) failed" if errors else "") + ".")
+            self.set_status(msg)
+            if not silent:
+                lines = [msg]
+                if added:
+                    lines.append("\nAdded: " + ", ".join(added))
+                if no_secret:
+                    lines.append("\nNo secret found (ask for one, or add it in Profiles...): " + ", ".join(no_secret))
+                if errors:
+                    lines.append("\n" + "\n".join(errors))
+                QMessageBox.information(self, "MON - Find servers", "\n".join(lines))
+            if on_done:
+                on_done()
+
+        def fail(err):
+            if not silent:
+                self._busy(False)
+                QMessageBox.warning(self, "MON - Find servers", err)
+            self.b_find.setEnabled(True)
+            self.set_status("Find servers: " + err.splitlines()[0])
+
+        self._tasks.append(run_task(lambda: discover_all(sources, secrets, skip_labels=skip), done, fail))
+
+    def auto_discover(self) -> None:
+        if self.cfg.auto_discover and self.cfg.aws_sources():
+            self.find_servers(silent=True)
 
     # ==========================================================================================
     #  Loading
@@ -1099,5 +1188,6 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     w = MainWindow(cfg)
     w.show()
-    QTimer.singleShot(0, lambda: w.set_status("Not connected. Pick a server and press Connect (Profiles... to add one)."))
+    QTimer.singleShot(0, lambda: w.set_status("Not connected. Pick a server and press Connect (Find servers adds all of them)."))
+    QTimer.singleShot(1500, w.auto_discover)
     return app.exec()

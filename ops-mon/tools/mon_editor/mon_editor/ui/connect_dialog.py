@@ -60,6 +60,10 @@ class ConnectDialog(QDialog):
         for b in (b_new, b_dup, b_del):
             row.addWidget(b)
         lv.addLayout(row)
+        b_find = QPushButton("Find all servers in AWS")
+        b_find.setToolTip("Adds every SQL Server (RDS) of your AWS accounts with its login secret - no passwords.")
+        b_find.clicked.connect(self._find_servers)
+        lv.addWidget(b_find)
         root.addWidget(left)
 
         # ---- right: form ----
@@ -282,6 +286,17 @@ class ConnectDialog(QDialog):
         if callable(cb):
             cb()
 
+    def _find_servers(self) -> None:
+        win = self.parent()
+        if not hasattr(win, "find_servers"):
+            return
+        if not self.cfg.aws_sources():
+            p = self._collect()
+            if p.auth == AUTH_SECRET and (p.aws_profile or p.secret_id):
+                self._save_profile()          # its AWS profile / region becomes the account to search
+        self.status.setText("Looking for SQL Servers in your AWS accounts ...")
+        win.find_servers(on_done=lambda: (self._reload_list(self.e_name.text().strip()), self.status.setText("")))
+
     # ---- AWS ----
     def _browse_secrets(self) -> None:
         region, prof = self.c_region.currentText().strip(), self.c_profile.currentText().strip()
@@ -318,7 +333,8 @@ class ConnectDialog(QDialog):
             self.status.setText("Enter the password (it is not saved).")
             return
         pwd = self.e_pwd.text()
-        self._set_busy(True, f"Connecting to {p.host or '(host from secret)'} ...")
+        self._set_busy(True, f"Connecting to {p.host or '(host from secret)'} ..."
+                       + (" If your AWS sign-in expired, a browser page opens: confirm it." if p.auth == AUTH_SECRET else ""))
 
         def work():
             conn = Connector(p, self.secrets, typed_password=pwd)
