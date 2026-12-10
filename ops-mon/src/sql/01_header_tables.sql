@@ -37,7 +37,7 @@ GO
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.11.2 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.11.3 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -101,6 +101,8 @@ GO
                     rebuild (the engine does them in its next cycles), each install step prints its duration.
              5.11.1: fix Msg 102 in the initial-collection batch (EXEC parameter = expression); the release gate fails
                     when that batch did not run.
+             5.11.3: re-running the installer in the same SSMS window no longer prints 'There is already an object
+                     named #MailProf' (the mail_profile check was skipped on the second run).
              5.11.2: tempdb check mail listed only ONE finding when there were several (variable concatenation with
                     ORDER BY an expression); the engine's own session no longer shows as a top tempdb consumer.
 ================================================================================
@@ -247,7 +249,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.11.2';
+DECLARE @version varchar(20) = '5.11.3';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -446,6 +448,7 @@ GO
 BEGIN TRY
     DECLARE @mp sysname = (SELECT setting_value FROM mon.Setting WHERE setting_name = 'mail_profile'),
             @only sysname = NULL, @nprof int = 0, @from_help bit = 0;
+    IF OBJECT_ID(N'tempdb..#MailProf') IS NOT NULL DROP TABLE #MailProf;   /* [5.11.3] re-run in the same SSMS window */
     CREATE TABLE #MailProf (principal_id int NULL, principal_name sysname NULL, profile_id int NULL, profile_name sysname NULL, is_default bit NULL);
     BEGIN TRY
         INSERT #MailProf(profile_name) SELECT name FROM msdb.dbo.sysmail_profile;
@@ -470,8 +473,10 @@ BEGIN TRY
             PRINT CONCAT(N'WARNING: mail_profile ''', @mp, N''' does not exist on this instance (', @nprof,
                          N' profile(s) in msdb.dbo.sysmail_profile). The self-test will fail: UPDATE OPS.mon.Setting SET setting_value = N''<profile>'' WHERE setting_name = ''mail_profile''; and re-run.');
     END;
+    DROP TABLE #MailProf;
 END TRY
 BEGIN CATCH
+    IF OBJECT_ID(N'tempdb..#MailProf') IS NOT NULL DROP TABLE #MailProf;
     PRINT CONCAT(N'mail_profile check skipped (not allowed to list Database Mail profiles here; sending is checked by the self-test): ', ERROR_MESSAGE());
 END CATCH;
 GO
