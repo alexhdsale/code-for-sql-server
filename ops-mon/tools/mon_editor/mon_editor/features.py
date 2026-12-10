@@ -85,6 +85,9 @@ class BatchOutcome:
     error: str = ""
     sets: list[ResultSet] = field(default_factory=list)
     seconds: float = 0.0
+    error_number: int = 0
+    rowcounts: list[int] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)     # [2.4] SSMS "Messages" lines in order
 
 
 @dataclass
@@ -108,6 +111,20 @@ class ScriptResult:
                 return b.sets
         return []
 
+    def ssms_text(self, completed: str | None = None) -> str:
+        """[2.4] The Messages tab as SSMS shows it: PRINT lines, '(n rows affected)', 'Msg n, Level 16, State 1, Line n',
+        'Commands completed successfully.' / 'Completion time: ...'."""
+        if self.connect_error:
+            return f"Cannot connect to {self.target}.\n{self.connect_error}"
+        out: list[str] = []
+        for b in self.batches:
+            out.extend(b.lines)
+        if not any(not b.ok for b in self.batches) and not any(b.lines for b in self.batches):
+            out.append("Commands completed successfully.")
+        out.append("")
+        out.append(f"Completion time: {completed or _dt.datetime.now().astimezone().isoformat(timespec='microseconds')}")
+        return "\n".join(out)
+
     def text(self) -> str:
         out = [f"===== {self.target} ====="]
         if self.connect_error:
@@ -121,6 +138,14 @@ class ScriptResult:
                 out.append(f"Msg (batch starting at line {b.line}): {b.error}")
         out.append(f"----- {len(self.batches)} batch(es), {len(self.errors)} error(s), {self.seconds:.1f} s -----")
         return "\n".join(out)
+
+
+_NUM = re.compile(r"\((\d+)\)\s*(?:\(SQL\w+\))?\s*$")
+
+
+def _native(raw: str) -> int:
+    m = _NUM.search(raw.strip())
+    return int(m.group(1)) if m else 0
 
 
 def _messages(cur) -> list[str]:
@@ -148,23 +173,45 @@ def run_script(conn, script: str, target: str = "", stop_on_error: bool = False,
             b = BatchOutcome(line, True)
             tb = time.time()
             cur = conn.cursor()
+
+            def take_msgs():
+                m = _messages(cur)
+                b.messages.extend(m)
+                b.lines.extend(m)
+
+            def take_rows():
+                rc = getattr(cur, "rowcount", -1)
+                if isinstance(rc, int) and rc >= 0 and not cur.description:
+                    b.rowcounts.append(rc)
+                    b.lines.append(f"({rc} row{'s' if rc != 1 else ''} affected)")
+
+            def take_error(exc):
+                raw = str(exc)
+                b.ok, b.error, b.error_number = False, _clean_odbc_error(raw), _native(raw)
+                b.lines.append(f"Msg {b.error_number or 50000}, Level 16, State 1, Line {line}")
+                b.lines.append(b.error)
+
             try:
                 cur.execute(sql)
                 while True:
-                    b.messages.extend(_messages(cur))
+                    take_msgs()
                     if cur.description:
                         cols = [d[0] for d in cur.description]
-                        b.sets.append(ResultSet(cols, [list(r) for r in cur.fetchall()]))
+                        rows = [list(r) for r in cur.fetchall()]
+                        b.sets.append(ResultSet(cols, rows))
+                        b.lines.append(f"({len(rows)} row{'s' if len(rows) != 1 else ''} affected)")
+                    else:
+                        take_rows()
                     try:
                         if not cur.nextset():
                             break
                     except Exception as exc:        # error raised after an earlier result / message
-                        b.messages.extend(_messages(cur))
-                        b.ok, b.error = False, _clean_odbc_error(str(exc))
+                        take_msgs()
+                        take_error(exc)
                         break
             except Exception as exc:
-                b.messages.extend(_messages(cur))
-                b.ok, b.error = False, _clean_odbc_error(str(exc))
+                take_msgs()
+                take_error(exc)
             finally:
                 try:
                     cur.close()

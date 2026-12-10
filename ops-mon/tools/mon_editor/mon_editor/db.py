@@ -23,6 +23,9 @@ class DbError(Exception):
     pass
 
 
+MON_MISSING_HINTS = ("Invalid object name 'mon.", "mon.fn_Setting", "Cannot find either column \"mon\"", "Cannot open database")
+
+
 # ----------------------------------------------------------------------------------------------
 #  Result set
 # ----------------------------------------------------------------------------------------------
@@ -641,6 +644,15 @@ class MonRepository:
         names = ["blocking", "requests", "open_tran", "tempdb", "waits", "cpu"]
         sets = self.run(SQL_NOW, timeout=120)
         return dict(zip(names, sets))
+
+
+    # -- [2.4] runbooks / diagnose ------------------------------------------------------------------
+    def runbooks(self) -> ResultSet:
+        return self.one("SET NOCOUNT ON; SELECT check_code, title, first_step, steps, fix_sql FROM mon.Runbook ORDER BY check_code;")
+
+    def diagnose(self, issue_key: str = "", check: str = "", database: str = "") -> list[ResultSet]:
+        return self.run("SET NOCOUNT ON; EXEC mon.usp_Diagnose @IssueKey = ?, @Check = ?, @Database = ?;",
+                        [issue_key or None, check or None, database or None], timeout=300)
 
 
 SQL_WINDOW = r"""

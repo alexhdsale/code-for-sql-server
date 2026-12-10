@@ -189,6 +189,9 @@ def build_help_html(catalog: ResultSet | None = None, settings: ResultSet | None
              "SQL Server Audit files, the default trace (also logins, users, roles, GRANT / DENY / REVOKE), the error log "
              "(database options) and a schema snapshot of sys.objects every 15 min (works with no permissions at all, but "
              "cannot tell who). The Source column says where each row came from; one change is stored once.</li>"
+             "<li><b>Runbooks</b> - a runbook per check and Run diagnosis (EXEC OPS.mon.usp_Diagnose); Issues tab &gt; Diagnose / runbook "
+             "opens it for the selected issue; Open fix in Deploy SQL copies the fix template (never run automatically).</li>"
+             "<li><b>Fleet</b> - every saved server at a glance; double-click connects.</li>"
              "<li><b>Deploy SQL</b> - run a script (GO batches, like SSMS) on one or many servers, results per server.</li>"
              "<li><b>Settings</b> - pick <i>Important</i> in Category for the settings you change most; APPLY saves (audited in Change log).</li>"
              "</ul></body></html>")
