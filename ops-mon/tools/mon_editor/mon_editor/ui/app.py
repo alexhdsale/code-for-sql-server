@@ -26,11 +26,17 @@ from ..discovery import discover_all
 from ..db import DB_BIT_COLUMNS, EDITABLE, ChangeSet, Connector, MonRepository, ResultSet, to_text
 from .connect_dialog import ConnectDialog
 from .models import EditableModel, FilterProxy, PillDelegate, ResultModel, run_task
+from .pages import DdlPage, DeployPage, DoctorPage, EmailTools, HelpPage, SecretDialog
+from ..db import DbError
+from ..features import IMPORTANT_SETTINGS
 from .theme import palette, stylesheet
 
 # tab order = the PowerShell editor, then the two new pages
 TABS = ["Databases", "Server checks", "Settings", "Backup retention", "Ola CommandLog", "Emails", "Change log",
-        "Issues", "Overview"]
+        "Issues", "Overview", "DDL changes", "Deploy SQL", "Doctor", "Help"]
+NEEDS_MON = {"Databases", "Server checks", "Settings", "Backup retention", "Ola CommandLog", "Emails", "Change log",
+             "Issues", "Overview", "DDL changes"}
+MON_MISSING = ("Invalid object name 'mon.", "mon.fn_Setting", "Cannot find either column \"mon\"")
 
 DB_HEADERS = {"database_name": "Database", "recovery_model": "Recovery", "state": "State",
               "retention_days": "Retention target (d)", "storage_retention_days": "Storage policy (d)",
@@ -225,6 +231,11 @@ class MainWindow(QMainWindow):
                                "server list. No passwords are asked or saved.")
         self.b_find.clicked.connect(lambda: self.find_servers())
         t.addWidget(self.b_find)
+        self.b_secret = QPushButton("Secret...")
+        self.b_secret.setToolTip("Re-read this server's login from AWS Secrets Manager (after a rotation / expiry), "
+                                 "see when it changed, copy the password for SSMS")
+        self.b_secret.clicked.connect(self.open_secret)
+        t.addWidget(self.b_secret)
         self.b_theme = QPushButton("◐")
         self.b_theme.setObjectName("Flat")
         self.b_theme.setToolTip("Light / dark theme")
@@ -287,6 +298,15 @@ class MainWindow(QMainWindow):
         self._build_changelog()
         self._build_issues()
         self._build_overview()
+        self.p_ddl = DdlPage(self)
+        self._tab("DDL changes", self.p_ddl)
+        self.p_deploy = DeployPage(self)
+        self._tab("Deploy SQL", self.p_deploy)
+        self.p_doctor = DoctorPage(self)
+        self._tab("Doctor", self.p_doctor)
+        self.p_help = HelpPage(self)
+        self._tab("Help", self.p_help)
+        self.catalog_rs = ResultSet([], [])
         self.tabs.currentChanged.connect(self._tab_changed)
 
         # ---- status bar with legend ----
@@ -296,7 +316,9 @@ class MainWindow(QMainWindow):
         self.legend = QLabel("")
         sb.addPermanentWidget(self.legend)
 
-        for keys, fn in (("F5", lambda: self.refresh(force=True)), ("Ctrl+S", self.apply_changes)):
+        for keys, fn in (("F5", lambda: self.refresh(force=True)), ("Ctrl+S", self.apply_changes),
+                         ("F9", lambda: self.p_deploy.deploy() if TABS[self.tabs.currentIndex()] == "Deploy SQL" else None),
+                         ("F1", lambda: self.tabs.setCurrentIndex(TABS.index("Help")))):
             a = QAction(self)
             a.setShortcut(QKeySequence(keys))
             a.triggered.connect(fn)
@@ -415,8 +437,14 @@ class MainWindow(QMainWindow):
         self.g_maillast = ResultGrid("Last 100 MON emails", self.p)
         self.g_mailsrv = ResultGrid("ALL Database Mail on this server per day: MON vs others", self.p)
         self.g_mailsubj = ResultGrid("Who sends the most (by subject, all senders)", self.p)
-        w = split(Qt.Horizontal, split(Qt.Vertical, self.g_mailday, self.g_maillast),
-                  split(Qt.Vertical, self.g_mailsrv, self.g_mailsubj))
+        grids = split(Qt.Horizontal, split(Qt.Vertical, self.g_mailday, self.g_maillast),
+                      split(Qt.Vertical, self.g_mailsrv, self.g_mailsubj))
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(6, 6, 6, 6)
+        self.email_tools = EmailTools(self)
+        v.addWidget(self.email_tools)
+        v.addWidget(grids, 1)
         self._tab("Emails", w)
 
     def _build_changelog(self) -> None:
@@ -512,6 +540,9 @@ class MainWindow(QMainWindow):
         QApplication.instance().setStyleSheet(stylesheet(self.p))
         for m in (self.m_db, self.m_srv, self.m_set, self.m_issues):
             m.set_palette(self.p)
+        if hasattr(self, "p_doctor"):
+            for m in (self.p_doctor.m, self.p_doctor.m_log, self.p_ddl.m, self.p_ddl.m_sum, self.p_deploy.m_res):
+                m.set_palette(self.p)
         for g in self._grids():
             g.model.set_palette(self.p)
         for t in (self.t_db, self.t_srv):
@@ -568,6 +599,8 @@ class MainWindow(QMainWindow):
             self._profile_picked()
         elif not self.cfg.profiles:
             self.c_server.setEditText("")
+        if hasattr(self, "p_deploy"):
+            self.p_deploy.fill_targets()
 
     def _profile_picked(self) -> None:
         p = self.cfg.profile(self.c_server.currentData() or self.c_server.currentText())
@@ -624,8 +657,7 @@ class MainWindow(QMainWindow):
         secrets = self.secrets
 
         def work():
-            repo = MonRepository(Connector(p, secrets, typed_password=pwd))
-            return repo, repo.summary()
+            return self._open(p, secrets, pwd)
 
         def done(res):
             self._busy(False)
@@ -648,6 +680,38 @@ class MainWindow(QMainWindow):
 
         self._tasks.append(run_task(work, done, fail))
 
+    @staticmethod
+    def _open(p: ServerProfile, secrets, pwd: str | None = None) -> tuple:
+        """Connect; [2.0] a server without OPS.mon (or without the OPS database) still connects, for the Doctor."""
+        repo = MonRepository(Connector(p, secrets, typed_password=pwd))
+        try:
+            return repo, repo.summary()
+        except DbError as exc:
+            msg = str(exc)
+            if any(t in msg for t in MON_MISSING):
+                return repo, {"not_installed": True, **repo.probe()}
+            if "Cannot open database" in msg:
+                q = ServerProfile(**vars(p))
+                q.database = "master"
+                repo2 = MonRepository(Connector(q, secrets, typed_password=pwd))
+                repo2.connector.creds = repo.connector.creds
+                return repo2, {"not_installed": True, **repo2.probe()}
+            raise
+
+    def reconnect(self) -> None:
+        if self.profile:
+            idx = self.c_server.findData(self.profile.name)
+            if idx >= 0:
+                self.c_server.setCurrentIndex(idx)
+            self.changes.clear()
+            self.connect_server()
+
+    def open_secret(self) -> None:
+        p = self.profile if self.profile else self._profile_from_bar()
+        if p.auth != AUTH_SECRET:
+            p = self._profile_from_bar()
+        SecretDialog(self, ServerProfile(**vars(p))).exec()
+
     def _connected(self, profile: ServerProfile, repo: MonRepository, summary: dict) -> None:
         if self.repo:
             self.repo.close()
@@ -655,6 +719,15 @@ class MainWindow(QMainWindow):
         self.changes.clear()
         self.loaded.clear()
         self._update_pending()
+        self.p_deploy.fill_targets()
+        if summary.get("not_installed"):
+            self.server_chip.setText(f"{profile.name}  ·  {repo.connector.login_name}  ·  OPS.mon not installed")
+            self.server_chip.show()
+            self.setWindowTitle(f"{APP_NAME} - {profile.name}")
+            self.set_status(f"Connected to {profile.name}: OPS.mon is not installed yet - Doctor > Install / upgrade OPS.mon.")
+            self.p_doctor.show_not_installed(summary)
+            self.tabs.setCurrentIndex(TABS.index("Doctor"))
+            return
         label = summary.get("server_label") or profile.name
         self._rename_to_label(profile, str(label))
         self.server_chip.setText(f"{label}  ·  {repo.connector.login_name}  ·  mon {summary.get('mon_version') or '?'}")
@@ -668,6 +741,10 @@ class MainWindow(QMainWindow):
             self.set_status(f"Connected to {label} as {repo.connector.login_name} ({src}).")
         self._load_editable()
         self.refresh(force=True)
+        if self.cfg.auto_fix:
+            QTimer.singleShot(800, lambda: self.p_doctor.run(fix=True, auto=True))
+        else:
+            QTimer.singleShot(800, lambda: self.p_doctor.run(fix=False, auto=True))
 
     def _rename_to_label(self, profile: ServerProfile, label: str) -> None:
         """[1.2] A server added by Find servers takes its OPS.mon server_label as its name."""
@@ -782,7 +859,7 @@ class MainWindow(QMainWindow):
 
     def _load_editable(self) -> None:
         repo = self.repo
-        if repo is None:
+        if repo is None or self.summary.get("not_installed"):
             return
 
         def work():
@@ -791,6 +868,8 @@ class MainWindow(QMainWindow):
         def done(res):
             cat, mat, srv, sets, summ = res
             self.summary = summ
+            self.catalog_rs = cat
+            self.p_help.render(cat, sets)
             self.catalog = {r["column_name"]: r for r in cat.dicts() if r.get("column_name")}
             headers, tips = dict(DB_HEADERS), {}
             for col, r in self.catalog.items():
@@ -805,6 +884,7 @@ class MainWindow(QMainWindow):
             self.c_cat.blockSignals(True)
             self.c_cat.clear()
             self.c_cat.addItem("All categories", "")
+            self.c_cat.addItem("★ Important", "__important__")
             for c in cats:
                 self.c_cat.addItem(c, c)
             self.c_cat.blockSignals(False)
@@ -832,6 +912,19 @@ class MainWindow(QMainWindow):
         if not force and tab in self.loaded:
             return
         repo = self.repo
+        if self.summary.get("not_installed") and tab in NEEDS_MON:
+            self.set_status("OPS.mon is not installed on this server - Doctor > Install / upgrade OPS.mon.")
+            return
+        if tab in ("Deploy SQL", "Help"):
+            return
+        if tab == "Doctor":
+            self.p_doctor.run(fix=False)
+            self.loaded.add(tab)
+            return
+        if tab == "DDL changes":
+            self.p_ddl.load()
+            self.loaded.add(tab)
+            return
         if tab in ("Databases", "Server checks", "Settings"):
             if force and len(self.changes):
                 r = QMessageBox.question(self, APP_NAME, "Discard unsaved changes and reload?")
@@ -858,7 +951,7 @@ class MainWindow(QMainWindow):
     def _tab_changed(self, i: int) -> None:
         if i >= 0:
             self._apply_filter()
-            self.refresh(force=TABS[i] in ("Issues", "Overview"))
+            self.refresh(force=TABS[i] in ("Issues", "Overview", "Doctor"))
 
     @staticmethod
     def _nth(sets: list[ResultSet], i: int) -> ResultSet | None:
@@ -941,14 +1034,20 @@ class MainWindow(QMainWindow):
         tab = TABS[self.tabs.currentIndex()] if self.tabs.currentIndex() >= 0 else ""
         if tab == "Settings":
             cat = self.c_cat.currentData()
-            if cat:
+            if cat == "__important__":
+                self.px_set.setFilterKeyColumn(self.m_set.column("setting_name"))
+                self.px_set.setFilterRegularExpression("^(" + "|".join(IMPORTANT_SETTINGS) + ")$")
+            elif cat:
                 self.px_set.setFilterKeyColumn(self.m_set.column("category"))
                 self.px_set.setFilterRegularExpression(f"^{cat}$")
             else:
                 self.px_set.setFilterKeyColumn(-1)
                 self.px_set.setFilterFixedString(text)
             return
-        targets = {"Databases": [self.px_db], "Server checks": [self.px_srv], "Issues": [self.px_issues]}.get(tab)
+        targets = {"Databases": [self.px_db], "Server checks": [self.px_srv], "Issues": [self.px_issues],
+                   "DDL changes": self.p_ddl.proxies, "Doctor": [self.p_doctor.px]}.get(tab)
+        if tab in ("Deploy SQL", "Help"):
+            return
         if targets is None:
             targets = [g.proxy for g in self._grids() if self.tabs.currentWidget().isAncestorOf(g)]
         for px in targets:
@@ -1190,4 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
     w.show()
     QTimer.singleShot(0, lambda: w.set_status("Not connected. Pick a server and press Connect (Find servers adds all of them)."))
     QTimer.singleShot(1500, w.auto_discover)
+    last = cfg.profile(cfg.last_profile) if cfg.last_profile else None
+    if last and last.auth != AUTH_SQL:
+        QTimer.singleShot(400, w.connect_server)          # [2.0] reconnect to the last server on start
     return app.exec()
