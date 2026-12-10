@@ -37,6 +37,7 @@ class ServerProfile:
     odbc_driver: str = ""               # empty = newest installed "ODBC Driver nn for SQL Server"
     rds_instance: str = ""              # [1.2] RDS DBInstanceIdentifier (set by "Find servers")
     discovered: bool = False            # [1.2] added by "Find servers": renamed to its OPS.mon server_label
+    environment: str = ""               # [2.2] AWS account name (Production / Stage / QA ...) shown next to the name
 
     @staticmethod
     def from_dict(d: dict) -> "ServerProfile":
@@ -59,6 +60,7 @@ class AppConfig:
     window_geometry: str = ""
     auto_discover: bool = True          # [1.2] look for new SQL Servers in the known AWS accounts at start-up
     auto_fix: bool = True               # [2.0] Doctor repairs stopped jobs / engine / DDL capture / mail on connect
+    aws_accounts: list = field(default_factory=list)   # [2.2] AWS accounts from the SSO sign-in (dicts, see aws_accounts.py)
 
     def aws_sources(self) -> list[tuple[str, str]]:
         """[1.2] Distinct (AWS profile, region) pairs of the Secrets Manager profiles = accounts to search."""
@@ -68,7 +70,16 @@ class AppConfig:
                 key = (p.aws_profile or "", p.aws_region or "us-east-1")
                 if key not in seen:
                     seen.append(key)
+        for a in self.aws_accounts:               # [2.2] every enabled account of the SSO sign-in
+            if a.get("enabled", True) and a.get("profile"):
+                key = (a["profile"], a.get("region") or "us-east-1")
+                if key not in seen:
+                    seen.append(key)
         return seen
+
+    def environment_of(self, aws_profile: str) -> str:
+        a = next((a for a in self.aws_accounts if a.get("profile") == aws_profile), None)
+        return str(a.get("account_name") or "") if a else ""
 
     def profile(self, name: str) -> ServerProfile | None:
         return next((p for p in self.profiles if p.name == name), None)
@@ -105,6 +116,7 @@ def load_config(path: Path | None = None) -> AppConfig:
         window_geometry=str(raw.get("window_geometry", "")),
         auto_discover=bool(raw.get("auto_discover", True)),
         auto_fix=bool(raw.get("auto_fix", True)),
+        aws_accounts=[a for a in raw.get("aws_accounts", []) if isinstance(a, dict)],
     )
     return cfg
 
@@ -119,6 +131,7 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> None:
         "window_geometry": cfg.window_geometry,
         "auto_discover": cfg.auto_discover,
         "auto_fix": cfg.auto_fix,
+        "aws_accounts": cfg.aws_accounts,
     }
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -150,6 +163,7 @@ def merge_discovered(cfg: AppConfig, servers, labels: dict | None = None) -> tup
         if same:
             before = (same.rds_instance, same.secret_id, same.host)
             same.rds_instance = same.rds_instance or d.instance_id
+            same.environment = same.environment or cfg.environment_of(d.aws_profile)
             if same.auth == AUTH_SECRET and not same.secret_id:
                 same.secret_id = d.secret_id
             if same.discovered:
@@ -169,7 +183,8 @@ def merge_discovered(cfg: AppConfig, servers, labels: dict | None = None) -> tup
             name = f"{name} ({d.instance_id})"
         cfg.profiles.append(ServerProfile(name=name, host=d.host, port=d.port or 1433, database="OPS",
                                           auth=AUTH_SECRET, secret_id=d.secret_id, aws_region=d.aws_region,
-                                          aws_profile=d.aws_profile, rds_instance=d.instance_id, discovered=True))
+                                          aws_profile=d.aws_profile, rds_instance=d.instance_id, discovered=True,
+                                          environment=cfg.environment_of(d.aws_profile)))
         added.append(name)
     cfg.profiles.sort(key=lambda p: p.name.lower())
     return added, updated
