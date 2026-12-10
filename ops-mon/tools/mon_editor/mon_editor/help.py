@@ -22,9 +22,11 @@ CHECK_GUIDE: dict[str, tuple[str, str, str]] = {
     "LOG": ("Age of the last LOG backup vs the SLA; broken log chain. FULL / BULK_LOGGED recovery only.",
             "Without log backups the log keeps growing and point-in-time restore is not possible.",
             "Run the log backup job; after a break in the chain take a FULL backup. SIMPLE databases show n/a."),
-    "RETENTION": ("Days of backup history on storage vs the target (per database override).",
-                  "You can only restore as far back as the oldest backup you still have.",
-                  "Fix the cleanup / lifecycle policy or lower the target on purpose (Databases tab, Retention target)."),
+    "RETENTION": ("Days of backup history vs the target (per database override); LOG chain breaks.",
+                  "You can only restore as far back as the oldest backup you still have. A LOG chain break (LSN) after "
+                  "the newest FULL means no point-in-time restore until the next FULL (status GAPS, CRITICAL).",
+                  "GAPS: take a FULL backup now. Slow intervals and breaks closed by a later FULL are shown as history "
+                  "only - nothing to fix. SHORT / POLICY: fix the cleanup / lifecycle policy or lower the target on purpose."),
     "CHECKDB": ("Age of the last known good DBCC CHECKDB (DBCC DBINFO / Ola CommandLog).",
                 "Corruption found late can be older than every backup you still have.",
                 "Schedule CHECKDB at least weekly (Ola DatabaseIntegrityCheck); on RDS also check it ran without errors."),

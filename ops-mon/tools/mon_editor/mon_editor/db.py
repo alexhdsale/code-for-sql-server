@@ -617,6 +617,57 @@ class MonRepository:
                                    username or None, password or None, profile, profile, profile, profile, profile])
 
 
+    # -- [2.1] config drift / live reports ----------------------------------------------------------
+    def config_drift(self, only_drift: bool = False) -> ResultSet:
+        return self.one("SET NOCOUNT ON; EXEC mon.usp_ShowConfigDrift @OnlyDrift = ?;", [1 if only_drift else 0])
+
+    def accept_baseline(self, database: str) -> None:
+        self.run("SET NOCOUNT ON; EXEC mon.usp_AcceptConfigBaseline @DatabaseName = ?;", [database], timeout=300)
+
+    def live_blocking(self) -> ResultSet:
+        return self.one(SQL_LIVE_BLOCKING)
+
+    def live_activity(self) -> ResultSet:
+        return self.one(SQL_LIVE_ACTIVITY)
+
+
+SQL_LIVE_BLOCKING = r"""
+SET NOCOUNT ON;
+WITH B AS (SELECT DISTINCT blocking_session_id AS sid FROM sys.dm_exec_requests WHERE blocking_session_id > 0)
+SELECT s.session_id,
+       CASE WHEN b.sid IS NOT NULL AND ISNULL(r.blocking_session_id, 0) = 0 THEN 'HEAD BLOCKER'
+            WHEN b.sid IS NOT NULL THEN 'BLOCKED + BLOCKING' ELSE 'BLOCKED' END AS role,
+       NULLIF(r.blocking_session_id, 0) AS blocked_by,
+       DB_NAME(COALESCE(r.database_id, s.database_id)) AS database_name,
+       r.wait_type, CONVERT(int, r.wait_time / 1000) AS wait_s, s.status,
+       DATEDIFF(SECOND, COALESCE(r.start_time, s.last_request_start_time), GETDATE()) AS running_s,
+       s.open_transaction_count AS open_tran, s.login_name, s.host_name, s.program_name,
+       LEFT(COALESCE(t.text, t2.text), 600) AS sql_text
+FROM sys.dm_exec_sessions AS s
+LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = s.session_id
+LEFT JOIN B AS b ON b.sid = s.session_id
+LEFT JOIN sys.dm_exec_connections AS c ON c.session_id = s.session_id
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+OUTER APPLY sys.dm_exec_sql_text(c.most_recent_sql_handle) AS t2
+WHERE b.sid IS NOT NULL OR r.blocking_session_id > 0
+ORDER BY CASE WHEN b.sid IS NOT NULL AND ISNULL(r.blocking_session_id, 0) = 0 THEN 0 ELSE 1 END, wait_s DESC;
+"""
+
+SQL_LIVE_ACTIVITY = r"""
+SET NOCOUNT ON;
+SELECT TOP (50) r.session_id, DB_NAME(r.database_id) AS database_name, r.status, r.command,
+       DATEDIFF(SECOND, r.start_time, GETDATE()) AS running_s, r.wait_type, CONVERT(int, r.wait_time / 1000) AS wait_s,
+       NULLIF(r.blocking_session_id, 0) AS blocked_by, r.cpu_time / 1000 AS cpu_s, r.logical_reads,
+       CONVERT(decimal(12,1), r.granted_query_memory * 8 / 1024.0) AS grant_mb, s.login_name, s.host_name, s.program_name,
+       LEFT(t.text, 400) AS sql_text
+FROM sys.dm_exec_requests AS r
+JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+WHERE s.is_user_process = 1 AND r.session_id <> @@SPID
+ORDER BY running_s DESC;
+"""
+
+
 SQL_PROBE = r"""
 SET NOCOUNT ON;
 SELECT DB_NAME() AS database_name, @@SERVERNAME AS server_name, ORIGINAL_LOGIN() AS login_name,
