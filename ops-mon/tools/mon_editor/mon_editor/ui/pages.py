@@ -1275,3 +1275,91 @@ class DriftPage(QWidget):
 
         self.win._tasks.append(run_task(work, lambda _: (self.win.set_status(f"Baseline accepted for {', '.join(dbs)}."), self.load()),
                                         lambda e: QMessageBox.warning(self, APP_NAME, e)))
+
+
+# ==============================================================================================
+#  [2.2] AWS accounts of the SSO sign-in (Production / Stage / QA ...)
+# ==============================================================================================
+class AccountsDialog(QDialog):
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.search_now = False
+        self.setWindowTitle("MON - AWS accounts")
+        self.resize(820, 460)
+        v = QVBoxLayout(self)
+        info = QLabel("Every AWS account your IAM Identity Center sign-in can open. MON Editor adds an AWS profile for each "
+                      "(no 'aws configure sso' per account) and <b>Find servers</b> searches the ticked accounts for SQL "
+                      "Servers and their secrets. Servers show their account, e.g. <i>[Stage]</i>. No password is asked.")
+        info.setWordWrap(True)
+        v.addWidget(info)
+        self.list = QListWidget()
+        v.addWidget(self.list, 1)
+        self.status = QLabel("")
+        self.status.setObjectName("Muted")
+        self.status.setWordWrap(True)
+        v.addWidget(self.status)
+        row = QHBoxLayout()
+        self.b_sync = QPushButton("Read accounts from AWS")
+        self.b_sync.clicked.connect(self.sync)
+        row.addWidget(self.b_sync)
+        row.addStretch(1)
+        b_save = QPushButton("Save")
+        b_save.clicked.connect(lambda: self._save(False))
+        b_find = QPushButton("Save + Find servers")
+        b_find.setObjectName("Primary")
+        b_find.clicked.connect(lambda: self._save(True))
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        for b in (b_save, b_find, cancel):
+            row.addWidget(b)
+        v.addLayout(row)
+        self._fill(win.cfg.aws_accounts)
+        if not win.cfg.aws_accounts:
+            QTimer.singleShot(100, self.sync)
+
+    def _fill(self, accounts: list[dict]) -> None:
+        self.list.clear()
+        for a in accounts:
+            it = QListWidgetItem(f"{a.get('account_name')}   ·   {a.get('account_id')}   ·   role {a.get('role') or '-'}"
+                                 f"   ·   profile {a.get('profile') or '-'}")
+            it.setData(Qt.UserRole, a.get("account_id"))
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if a.get("enabled", True) and a.get("profile") else Qt.Unchecked)
+            self.list.addItem(it)
+        if accounts:
+            self.status.setText(f"{len(accounts)} account(s).")
+
+    def sync(self) -> None:
+        from ..aws_accounts import sync_accounts
+        base = self.win._sso_base_profile()
+        if not base:
+            self.status.setText("No AWS SSO profile on this PC yet: run 'aws configure sso' once for any account "
+                                "(see the README), then press Read accounts.")
+            return
+        self.b_sync.setEnabled(False)
+        self.status.setText(f"Reading your AWS accounts with profile {base} ... (if the sign-in expired a browser page "
+                            "opens: Allow)")
+
+        def done(accs):
+            self.b_sync.setEnabled(True)
+            self.win._store_accounts(accs)
+            self._fill(self.win.cfg.aws_accounts)
+            made = [a.profile for a in accs if a.created]
+            self.status.setText(f"{len(accs)} account(s) found." + (f" Profiles added to ~/.aws/config: {', '.join(made)}." if made else ""))
+
+        def fail(e):
+            self.b_sync.setEnabled(True)
+            self.status.setText("Could not read the accounts: " + e)
+
+        self.win._tasks.append(run_task(lambda: sync_accounts(base), done, fail))
+
+    def _save(self, find: bool) -> None:
+        on = {self.list.item(i).data(Qt.UserRole): self.list.item(i).checkState() == Qt.Checked
+              for i in range(self.list.count())}
+        for a in self.win.cfg.aws_accounts:
+            if a.get("account_id") in on:
+                a["enabled"] = on[a["account_id"]]
+        self.win.save_config()
+        self.search_now = find
+        self.accept()

@@ -19,14 +19,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QPlainTextEdit, QPushButton, QSplitter, QTableView, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, MIN_MON_VERSION, __version__
-from ..aws_secrets import SecretProvider, aws_profiles
+from ..aws_accounts import profile_settings, sync_accounts
+from ..aws_secrets import SecretProvider, SsoLoginRequired, aws_profiles, sso_login
 from ..config import (AUTH_MODES, AUTH_SECRET, AUTH_SQL, AppConfig, ServerProfile, load_config, merge_discovered,
                       save_config)
 from ..discovery import discover_all
 from ..db import DB_BIT_COLUMNS, EDITABLE, ChangeSet, Connector, MonRepository, ResultSet, to_text
 from .connect_dialog import ConnectDialog
 from .models import EditableModel, FilterProxy, PillDelegate, ResultModel, run_task
-from .pages import DdlPage, DeployPage, DoctorPage, DriftPage, EmailTools, HelpPage, ReportsPage, SecretDialog
+from .pages import AccountsDialog, DdlPage, DeployPage, DoctorPage, DriftPage, EmailTools, HelpPage, ReportsPage, SecretDialog
 from ..db import DbError
 from ..features import IMPORTANT_SETTINGS
 from .theme import palette, stylesheet
@@ -42,6 +43,11 @@ DB_HEADERS = {"database_name": "Database", "recovery_model": "Recovery", "state"
               "retention_days": "Retention target (d)", "storage_retention_days": "Storage policy (d)",
               "notes": "Notes", "last_checkdb": "Last good CHECKDB", "checkdb_source": "CHECKDB source",
               "modified_utc": "Modified (UTC)", "modified_by": "Modified by"}
+
+
+def _no_login(profile: str) -> None:
+    """Start-up search never opens a browser."""
+    raise SsoLoginRequired("AWS sign-in expired (start-up search does not open the browser).", profile)
 
 
 def _fmt_age(utc, now_utc) -> str:
@@ -231,6 +237,11 @@ class MainWindow(QMainWindow):
                                "server list. No passwords are asked or saved.")
         self.b_find.clicked.connect(lambda: self.find_servers())
         t.addWidget(self.b_find)
+        self.b_accounts = QPushButton("AWS accounts...")
+        self.b_accounts.setToolTip("Production, Stage, QA, Dev ...: every AWS account your SSO sign-in can open. "
+                                   "Find servers searches the ticked ones.")
+        self.b_accounts.clicked.connect(self.open_accounts)
+        t.addWidget(self.b_accounts)
         self.b_secret = QPushButton("Secret...")
         self.b_secret.setToolTip("Re-read this server's login from AWS Secrets Manager (after a rotation / expiry), "
                                  "see when it changed, copy the password for SSMS")
@@ -596,7 +607,7 @@ class MainWindow(QMainWindow):
         self.c_server.blockSignals(True)
         self.c_server.clear()
         for p in self.cfg.profiles:
-            self.c_server.addItem(p.name, p.name)
+            self.c_server.addItem(f"{p.name}   [{p.environment}]" if p.environment else p.name, p.name)
         self.c_server.blockSignals(False)
         if self.cfg.last_profile and self.cfg.profile(self.cfg.last_profile):
             self.c_server.setCurrentIndex(self.c_server.findData(self.cfg.last_profile))
@@ -626,7 +637,10 @@ class MainWindow(QMainWindow):
 
     def _profile_from_bar(self) -> ServerProfile:
         text = self.c_server.currentText().strip()
-        base = self.cfg.profile(text) or self.cfg.profile(self.c_server.currentData() or "")
+        data = self.c_server.currentData() or ""
+        if data and text.startswith(data + "   ["):
+            text = data                                   # "[Stage]" suffix in the list
+        base = self.cfg.profile(text) or self.cfg.profile(data)
         p = ServerProfile(**vars(base)) if base else ServerProfile(name=text or "Server", host=text)
         p.auth = self.c_auth.currentData()
         if p.auth == AUTH_SECRET:
@@ -766,7 +780,8 @@ class MainWindow(QMainWindow):
     # ==========================================================================================
     def find_servers(self, silent: bool = False, on_done=None) -> None:
         sources = self.cfg.aws_sources()
-        if not sources:
+        base = self._sso_base_profile()
+        if not sources and not base:
             if silent:
                 return
             profs = aws_profiles()
@@ -793,6 +808,10 @@ class MainWindow(QMainWindow):
                 self._busy(False)
             self.b_find.setEnabled(True)
             servers, errors = res["servers"], res["errors"]
+            if res.get("accounts") is not None:
+                self._store_accounts(res["accounts"])
+            elif res.get("account_error") and not silent:
+                errors = errors + [f"AWS accounts: {res['account_error']}"]
             added, updated = merge_discovered(self.cfg, servers, res["labels"])
             if added or updated:
                 self.save_config()
@@ -801,7 +820,8 @@ class MainWindow(QMainWindow):
                 if cur and self.cfg.profile(cur):
                     self.c_server.setCurrentIndex(self.c_server.findData(cur))
             no_secret = [d.instance_id for d in servers if not d.ok]
-            msg = (f"Found {len(servers)} SQL Server(s): {len(added)} new, {len(updated)} updated"
+            msg = (f"Found {len(servers)} SQL Server(s) in {len(res.get('sources') or sources)} AWS account(s): "
+                   f"{len(added)} new, {len(updated)} updated"
                    + (f", {len(no_secret)} without a readable secret" if no_secret else "")
                    + (f"; {len(errors)} account(s) failed" if errors else "") + ".")
             self.set_status(msg)
@@ -824,11 +844,62 @@ class MainWindow(QMainWindow):
             self.b_find.setEnabled(True)
             self.set_status("Find servers: " + err.splitlines()[0])
 
-        self._tasks.append(run_task(lambda: discover_all(sources, secrets, skip_labels=skip), done, fail))
+        known = {a.get("account_id"): a for a in self.cfg.aws_accounts}
+
+        def work():
+            res = {"accounts": None, "account_error": ""}
+            srcs = list(sources)
+            if base:
+                try:
+                    accs = sync_accounts(base, login_fn=(_no_login if silent else sso_login))
+                    res["accounts"] = accs
+                    for a in accs:
+                        a.enabled = bool(known.get(a.account_id, {}).get("enabled", a.enabled))
+                        key = (a.profile, a.region)
+                        if a.enabled and a.profile and key not in srcs:
+                            srcs.append(key)
+                except Exception as exc:          # accounts are a bonus: search the known ones anyway
+                    res["account_error"] = str(exc).splitlines()[0]
+            res.update(discover_all(srcs, secrets, skip_labels=skip))
+            res["sources"] = srcs
+            return res
+
+        self._tasks.append(run_task(work, done, fail))
 
     def auto_discover(self) -> None:
-        if self.cfg.auto_discover and self.cfg.aws_sources():
+        if self.cfg.auto_discover and (self.cfg.aws_sources() or self._sso_base_profile()):
             self.find_servers(silent=True)
+
+    # ---- [2.2] AWS accounts (Production / Stage / QA ...) -------------------------------------------
+    def _sso_base_profile(self) -> str:
+        """An AWS profile with an IAM Identity Center sign-in: the one your servers use, else any SSO profile."""
+        cands = [p.aws_profile for p in self.cfg.profiles if p.auth == AUTH_SECRET and p.aws_profile]
+        cands += [a.get("profile") for a in self.cfg.aws_accounts if a.get("profile")]
+        cands += aws_profiles()
+        for c in cands:
+            s = profile_settings(c)
+            if s.get("sso_session") or s.get("sso_start_url"):
+                return c
+        return ""
+
+    def _store_accounts(self, accounts) -> None:
+        old = {a.get("account_id"): a for a in self.cfg.aws_accounts}
+        new = []
+        for a in accounts:
+            d = a.to_dict()
+            if a.account_id in old:
+                d["enabled"] = bool(old[a.account_id].get("enabled", True))
+            new.append(d)
+        self.cfg.aws_accounts = new
+        for p in self.cfg.profiles:                       # environment for servers found earlier
+            if p.aws_profile and not p.environment:
+                p.environment = self.cfg.environment_of(p.aws_profile)
+        self.save_config()
+
+    def open_accounts(self) -> None:
+        dlg = AccountsDialog(self)
+        if dlg.exec() == QDialog.Accepted and dlg.search_now:
+            self.find_servers()
 
     # ==========================================================================================
     #  Loading
