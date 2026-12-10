@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - 'ops-mon/tools/mon_editor/**'
+      - 'ops-mon/install/MON_Install.sql'
       - '.github/workflows/mon-editor-exe.yml'
   workflow_dispatch:
 permissions:
@@ -25,12 +26,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pyinstaller pytest "moto[secretsmanager]"
-      - name: Tests (24, offscreen, no SQL Server / AWS)
+      - name: Bundle the OPS.mon installer (Doctor > Install / upgrade runs it from the exe)
+        shell: bash
+        run: mkdir -p mon_editor/sql && cp ../../install/MON_Install.sql mon_editor/sql/MON_Install.sql
+      - name: Tests (offscreen, no SQL Server / AWS)
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest tests -q
       - name: Build exe
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name MON-Editor --collect-submodules mon_editor --collect-data botocore --exclude-module tkinter run_app.py
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name MON-Editor --collect-submodules mon_editor --add-data "mon_editor/sql/MON_Install.sql;mon_editor/sql" --collect-data botocore --exclude-module tkinter run_app.py
       - name: Version
         id: ver
         shell: bash
@@ -50,4 +54,4 @@ jobs:
             OPS.mon MON Editor ${{ steps.ver.outputs.v }} for Windows - single file, no Python needed.
             Needs Microsoft ODBC Driver 18 (or 17) for SQL Server (SSMS 19+ installs it).
             Download MON-Editor.exe, run it. If SmartScreen warns: More info -> Run anyway (unsigned build).
-            Built from ${{ github.sha }}; 24 tests passed on windows-latest.
+            Includes the OPS.mon installer (Doctor > Install / upgrade). Built from ${{ github.sha }}; all tests passed on windows-latest.
