@@ -161,6 +161,34 @@ BEGIN
                               WHERE x.event_hash = HASHBYTES('SHA2_256', CONVERT(varbinary(max),
                                     CONCAT(CONVERT(nvarchar(23), H.log_utc, 121), N'|', H.ProcessInfo, N'|', H.message))));
 
+            /* [5.12.2] DDL source ERRORLOG: database option changes ("Setting database option X to Y for database 'Z'.") */
+            IF OBJECT_ID(N'mon.usp_SaveDdlEvents', N'P') IS NOT NULL
+               AND ISNULL(NULLIF(mon.fn_Setting('ddl_sources'), N''), N'AUTO') <> N'OFF'
+               AND (ISNULL(NULLIF(mon.fn_Setting('ddl_sources'), N''), N'AUTO') = N'AUTO'
+                    OR CHARINDEX(N'ERRORLOG', UPPER(mon.fn_Setting('ddl_sources'))) > 0)
+            BEGIN
+                BEGIN TRY
+                    CREATE TABLE #DdlNew (event_utc datetime2(3), action varchar(10), object_type nvarchar(60), database_name sysname NULL,
+                                          object_name nvarchar(256) NULL, login_name nvarchar(256) NULL, host_name nvarchar(256) NULL,
+                                          app_name nvarchar(256) NULL, sql_text nvarchar(max) NULL, source varchar(10), prio int, window_s int);
+                    INSERT #DdlNew
+                    SELECT mon.fn_ServerToUtc(e.LogDate), 'ALTER', N'DATABASE', x.db, x.db, NULL, NULL, NULL,
+                           CONCAT(e.[Text], N'  (', e.ProcessInfo, N', error log)'), 'ERRORLOG', 5, 120
+                    FROM #EL AS e
+                    CROSS APPLY (SELECT CHARINDEX(N'for database ''', e.[Text]) AS p) AS q
+                    CROSS APPLY (SELECT SUBSTRING(e.[Text], q.p + 14,
+                                                  LEN(e.[Text]) - q.p - 14 - CASE WHEN RIGHT(e.[Text], 2) = N'''.' THEN 1 ELSE 0 END) AS db) AS x
+                    WHERE e.[Text] LIKE N'Setting database option % for database %'
+                      AND q.p > 0
+                      AND mon.fn_ServerToUtc(e.LogDate) > DATEADD(MINUTE, -10, @wm);
+                    EXEC mon.usp_SaveDdlEvents;
+                    DROP TABLE #DdlNew;
+                END TRY
+                BEGIN CATCH
+                    IF OBJECT_ID(N'tempdb..#DdlNew') IS NOT NULL DROP TABLE #DdlNew;
+                END CATCH;
+            END;
+
             /* Failed logins newer than the watermark, aggregated per hour. */
             ;WITH L AS
             (

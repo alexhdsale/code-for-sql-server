@@ -152,7 +152,8 @@ BEGIN
                  (N'mon.usp_SendSummary'), (N'mon.usp_RunScheduledEmails'), (N'mon.usp_AckIssue'), (N'mon.usp_ResolveIssue'), (N'mon.usp_ShowDataRetention'),
                  (N'mon.TempdbSample'), (N'mon.TempdbDaily'), (N'mon.RcsiCutover'), (N'mon.usp_CollectTempdb'), (N'mon.usp_SnapshotTempdbDaily'),
                  (N'mon.usp_SendTempdbReport'), (N'mon.usp_RunTempdbReport'), (N'mon.FileStatsRecent'), (N'mon.usp_SetRcsiCutover'), (N'mon.usp_ShowTempdb'),
-                 (N'mon.DdlEvent'), (N'mon.usp_CollectDdlEvents'), (N'mon.usp_ShowDdlEvents'), (N'mon.usp_EnsureDdlCapture'), (N'mon.SelfHealLog'), (N'mon.usp_SelfHeal'), (N'mon.usp_ShowConfigDrift')) AS r(n);
+                 (N'mon.DdlEvent'), (N'mon.usp_CollectDdlEvents'), (N'mon.usp_ShowDdlEvents'), (N'mon.usp_EnsureDdlCapture'), (N'mon.SelfHealLog'), (N'mon.usp_SelfHeal'), (N'mon.usp_ShowConfigDrift'),
+                 (N'mon.usp_SaveDdlEvents'), (N'mon.usp_SnapshotObjects'), (N'mon.ObjectSnapshot')) AS r(n);
 
     /* 2. Every view in [mon] binds (cheap, no side effects) */
     DECLARE v CURSOR LOCAL FAST_FORWARD FOR
