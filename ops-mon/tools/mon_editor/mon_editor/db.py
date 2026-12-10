@@ -631,6 +631,109 @@ class MonRepository:
         return self.one(SQL_LIVE_ACTIVITY)
 
 
+    # -- [2.3] time-window / current-activity emails --------------------------------------------------
+    def window_data(self, hours: int) -> dict:
+        names = ["changes", "blocking", "jobs", "deadlocks", "errorlog", "cpu", "logins", "ddl"]
+        sets = self.run(SQL_WINDOW, [int(hours)], timeout=300)
+        return dict(zip(names, sets))
+
+    def now_data(self) -> dict:
+        names = ["blocking", "requests", "open_tran", "tempdb", "waits", "cpu"]
+        sets = self.run(SQL_NOW, timeout=120)
+        return dict(zip(names, sets))
+
+
+SQL_WINDOW = r"""
+SET NOCOUNT ON;
+DECLARE @h int = ?;
+DECLARE @tz nvarchar(100) = ISNULL(mon.fn_Setting('display_time_zone'), N'Eastern Standard Time'),
+        @since datetime2(0) = DATEADD(HOUR, -@h, SYSUTCDATETIME());
+SELECT CONVERT(varchar(16), mon.fn_UtcToLocal(c.change_utc, @tz), 120) AS [when], c.change_type AS [change],
+       ISNULL(c.new_severity, c.old_severity) AS severity, i.category, i.database_name AS [database], i.title
+FROM mon.IssueChange AS c JOIN mon.Issue AS i ON i.issue_id = c.issue_id
+WHERE c.change_utc >= @since ORDER BY c.change_utc DESC;
+SELECT CONVERT(varchar(16), mon.fn_UtcToLocal(e.blocked_since_utc, @tz), 120) AS [started],
+       CASE WHEN e.is_open = 1 THEN 'OPEN' ELSE 'ended' END AS [state],
+       CONCAT(DATEDIFF(SECOND, e.blocked_since_utc, ISNULL(e.ended_utc, e.last_seen_utc)) / 60, N' min') AS duration,
+       e.max_blocked_count AS [max blocked], e.head_session_id AS [head session], e.head_login AS [head login],
+       e.head_host AS [host], e.head_program AS [program], e.head_database AS [database], e.top_wait_type AS [wait],
+       LEFT(e.head_sql, 300) AS [head statement]
+FROM mon.BlockingEpisode AS e WHERE e.last_seen_utc >= @since ORDER BY e.blocked_since_utc DESC;
+SELECT CONVERT(varchar(16), mon.fn_UtcToLocal(f.run_start_utc, @tz), 120) AS [started], f.job_name AS job,
+       f.failed_step_name AS [step], CONCAT(f.duration_s / 60, N' min') AS duration, LEFT(f.message, 400) AS message
+FROM mon.AgentFailure AS f WHERE f.run_start_utc >= @since ORDER BY f.run_start_utc DESC;
+SELECT CONVERT(varchar(16), mon.fn_UtcToLocal(d.event_utc, @tz), 120) AS [when], d.database_name AS [database],
+       d.process_count AS processes, d.victim_login AS [victim login], d.victim_app AS [victim app], d.objects,
+       LEFT(d.victim_sql, 300) AS [victim statement]
+FROM mon.Deadlock AS d WHERE d.event_utc >= @since ORDER BY d.event_utc DESC;
+SELECT CONVERT(varchar(16), mon.fn_UtcToLocal(l.log_utc, @tz), 120) AS [when], l.severity, l.error_number AS [error],
+       LEFT(l.message, 500) AS message
+FROM mon.ErrorLogEvent AS l WHERE l.log_utc >= @since ORDER BY l.log_utc DESC;
+SELECT CONVERT(int, AVG(CONVERT(int, c.sql_cpu_pct))) AS [avg SQL CPU %], MAX(c.sql_cpu_pct) AS [peak SQL CPU %],
+       (SELECT TOP (1) CONVERT(varchar(16), mon.fn_UtcToLocal(x.sample_utc, @tz), 120) FROM mon.CpuSample AS x
+        WHERE x.sample_utc >= @since ORDER BY x.sql_cpu_pct DESC, x.sample_utc DESC) AS [peak at],
+       MAX(c.other_cpu_pct) AS [peak other CPU %], COUNT(*) AS samples
+FROM mon.CpuSample AS c WHERE c.sample_utc >= @since;
+SELECT f.login_name AS [login], f.client_address AS [client], f.reason, SUM(f.failures) AS failures
+FROM mon.LoginFailure AS f WHERE f.hour_utc >= DATEADD(HOUR, -1, @since)
+GROUP BY f.login_name, f.client_address, f.reason ORDER BY failures DESC;
+IF OBJECT_ID(N'mon.DdlEvent', N'U') IS NOT NULL
+    EXEC sys.sp_executesql N'SELECT CONVERT(varchar(16), mon.fn_UtcToLocal(e.event_utc, @tz), 120) AS [when], e.action,
+           e.object_type AS [type], e.database_name AS [database], e.object_name AS [object], e.login_name AS [who],
+           e.host_name AS [host], e.source FROM mon.DdlEvent AS e WHERE e.event_utc >= @since ORDER BY e.event_utc DESC;',
+         N'@tz nvarchar(100), @since datetime2(0)', @tz = @tz, @since = @since;
+ELSE
+    SELECT CAST(NULL AS varchar(16)) AS [when] WHERE 1 = 0;
+"""
+
+SQL_NOW = r"""
+SET NOCOUNT ON;
+WITH B AS (SELECT DISTINCT blocking_session_id AS sid FROM sys.dm_exec_requests WHERE blocking_session_id > 0)
+SELECT s.session_id AS [session],
+       CASE WHEN b.sid IS NOT NULL AND ISNULL(r.blocking_session_id, 0) = 0 THEN 'HEAD BLOCKER'
+            WHEN b.sid IS NOT NULL THEN 'BLOCKED + BLOCKING' ELSE 'BLOCKED' END AS role,
+       NULLIF(r.blocking_session_id, 0) AS [blocked by], DB_NAME(COALESCE(r.database_id, s.database_id)) AS [database],
+       r.wait_type AS [wait], CONVERT(int, r.wait_time / 1000) AS [wait s], s.login_name AS [login], s.host_name AS [host],
+       s.program_name AS [program], LEFT(COALESCE(t.text, t2.text), 400) AS [statement]
+FROM sys.dm_exec_sessions AS s
+LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = s.session_id
+LEFT JOIN B AS b ON b.sid = s.session_id
+LEFT JOIN sys.dm_exec_connections AS c ON c.session_id = s.session_id
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+OUTER APPLY sys.dm_exec_sql_text(c.most_recent_sql_handle) AS t2
+WHERE b.sid IS NOT NULL OR r.blocking_session_id > 0
+ORDER BY CASE WHEN b.sid IS NOT NULL AND ISNULL(r.blocking_session_id, 0) = 0 THEN 0 ELSE 1 END, [wait s] DESC;
+SELECT TOP (25) r.session_id AS [session], DB_NAME(r.database_id) AS [database], r.status, r.command,
+       DATEDIFF(SECOND, r.start_time, GETDATE()) AS [running s], r.wait_type AS [wait], r.cpu_time / 1000 AS [cpu s],
+       r.logical_reads AS reads, CONVERT(decimal(12,1), r.granted_query_memory * 8 / 1024.0) AS [grant MB],
+       s.login_name AS [login], s.host_name AS [host], s.program_name AS [program], LEFT(t.text, 300) AS [statement]
+FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+WHERE s.is_user_process = 1 AND r.session_id <> @@SPID
+ORDER BY [running s] DESC;
+SELECT TOP (25) st.session_id AS [session], DB_NAME(dt.database_id) AS [database],
+       DATEDIFF(SECOND, at.transaction_begin_time, GETDATE()) / 60 AS [open min], s.status, s.login_name AS [login],
+       s.host_name AS [host], s.program_name AS [program],
+       CONVERT(decimal(12,1), dt.database_transaction_log_bytes_used / 1048576.0) AS [log MB]
+FROM sys.dm_tran_session_transactions AS st
+JOIN sys.dm_tran_active_transactions AS at ON at.transaction_id = st.transaction_id
+LEFT JOIN sys.dm_tran_database_transactions AS dt ON dt.transaction_id = st.transaction_id AND dt.database_id > 4
+JOIN sys.dm_exec_sessions AS s ON s.session_id = st.session_id
+WHERE st.session_id <> @@SPID AND at.transaction_begin_time < DATEADD(MINUTE, -1, GETDATE())
+ORDER BY at.transaction_begin_time;
+SELECT CONVERT(decimal(12,1), SUM(u.unallocated_extent_page_count) * 8 / 1024.0) AS [free MB],
+       CONVERT(decimal(12,1), SUM(u.version_store_reserved_page_count) * 8 / 1024.0) AS [version store MB],
+       CONVERT(decimal(12,1), SUM(u.user_object_reserved_page_count) * 8 / 1024.0) AS [user objects MB],
+       CONVERT(decimal(12,1), SUM(u.internal_object_reserved_page_count) * 8 / 1024.0) AS [internal objects MB]
+FROM tempdb.sys.dm_db_file_space_usage AS u;
+SELECT TOP (10) w.wait_type AS [wait], COUNT(*) AS tasks, MAX(w.wait_duration_ms) / 1000 AS [longest s]
+FROM sys.dm_os_waiting_tasks AS w JOIN sys.dm_exec_sessions AS s ON s.session_id = w.session_id AND s.is_user_process = 1
+GROUP BY w.wait_type ORDER BY tasks DESC;
+SELECT CONVERT(int, AVG(CONVERT(int, c.sql_cpu_pct))) AS [SQL CPU % (15 min avg)], MAX(c.sql_cpu_pct) AS [peak %]
+FROM mon.CpuSample AS c WHERE c.sample_utc >= DATEADD(MINUTE, -15, SYSUTCDATETIME());
+"""
+
+
 SQL_LIVE_BLOCKING = r"""
 SET NOCOUNT ON;
 WITH B AS (SELECT DISTINCT blocking_session_id AS sid FROM sys.dm_exec_requests WHERE blocking_session_id > 0)

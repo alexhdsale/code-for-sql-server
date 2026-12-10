@@ -27,6 +27,10 @@ class ReportDef:
 
 
 REPORTS = [
+    ReportDef("window", "Last 6 hours", "Only what happened in the last hours: issue changes, blocking, job failures, deadlocks, "
+              "error log, CPU, failed logins, DDL changes.", live=True),
+    ReportDef("now", "Current activity", "Right now: blocking chains, running requests, open transactions, tempdb, waits, CPU.",
+              live=True),
     ReportDef("digest", "Daily report (full)", "The full daily report exactly as it would be mailed now."),
     ReportDef("summary", "Daily summary", "The short daily summary as it would be mailed now."),
     ReportDef("tempdb", "tempdb check", "Yesterday's tempdb check (forced)."),
@@ -94,7 +98,72 @@ def _kpis(pairs: list[tuple[str, object, str]]) -> str:
     return f"<table cellspacing='0' style='border-collapse:collapse;margin-bottom:10px'><tr>{cells}</tr></table>"
 
 
-def build_report(repo, key: str, label: str) -> tuple[str, str]:
+def _section(title: str, rs: ResultSet | None, empty: str) -> str:
+    n = len(rs.rows) if rs is not None else 0
+    return f"<h3 style='margin:14px 0 4px 0'>{_esc(title)}{f' ({n})' if n else ''}</h3>" + table(rs, empty=empty)
+
+
+def build_window(repo, hours: int, label: str) -> tuple[str, str]:
+    """Only what happened in the last N hours (not the daily report's 'since the last report / full state')."""
+    d = repo.window_data(hours)
+    ch = d.get("changes") or ResultSet([], [])
+    opened = sum(1 for r in ch.rows if str(r[1]) == "OPENED")
+    crit = sum(1 for r in ch.rows if str(r[1]) == "OPENED" and str(r[2]) == "CRITICAL")
+    resolved = sum(1 for r in ch.rows if str(r[1]) == "RESOLVED")
+    blk = d.get("blocking") or ResultSet([], [])
+    jobs = d.get("jobs") or ResultSet([], [])
+    cpu = (d.get("cpu").dicts()[0] if d.get("cpu") and d["cpu"].rows else {})
+    body = _kpis([("Opened", opened, "#b7791f" if opened else "#16a34a"),
+                  ("of them critical", crit, "#dc2626" if crit else "#16a34a"),
+                  ("Resolved", resolved, None),
+                  ("Blocking episodes", len(blk.rows), "#b7791f" if blk.rows else "#16a34a"),
+                  ("Job failures", len(jobs.rows), "#dc2626" if jobs.rows else "#16a34a"),
+                  ("Peak SQL CPU", f"{cpu.get('peak SQL CPU %') if cpu.get('peak SQL CPU %') is not None else '-'}%", None)])
+    body += _section("Issue changes", ch, "No issue opened, escalated or resolved.")
+    body += _section("Blocking", blk, "No blocking.")
+    body += _section("SQL Agent job failures", jobs, "No job failed.")
+    body += _section("Deadlocks", d.get("deadlocks"), "No deadlocks.")
+    body += _section("Error log (high-signal)", d.get("errorlog"), "Nothing important in the error log.")
+    body += _section("CPU", d.get("cpu"), "No CPU samples.")
+    body += _section("Failed logins", d.get("logins"), "No failed logins.")
+    body += _section("DDL changes", d.get("ddl"), "No schema / security changes.")
+    title = f"Last {hours} hours"
+    return f"[{label}] {title}: {opened} opened, {resolved} resolved, {len(blk.rows)} blocking, {len(jobs.rows)} job failures", \
+        page(title, label, body, f"window: now minus {hours} h")
+
+
+def build_now(repo, label: str) -> tuple[str, str]:
+    d = repo.now_data()
+    blk = d.get("blocking") or ResultSet([], [])
+    req = d.get("requests") or ResultSet([], [])
+    ot = d.get("open_tran") or ResultSet([], [])
+    heads = sum(1 for r in blk.rows if str(r[1]) == "HEAD BLOCKER")
+    cpu = (d.get("cpu").dicts()[0] if d.get("cpu") and d["cpu"].rows else {})
+    cpu_v = cpu.get("SQL CPU % (15 min avg)")
+    body = _kpis([("Head blockers", heads, "#dc2626" if heads else "#16a34a"),
+                  ("Sessions blocked", len(blk.rows) - heads, "#b7791f" if len(blk.rows) > heads else "#16a34a"),
+                  ("Running requests", len(req.rows), None),
+                  ("Open transactions > 1 min", len(ot.rows), "#b7791f" if ot.rows else "#16a34a"),
+                  ("SQL CPU (15 min)", f"{cpu_v if cpu_v is not None else '-'}%", None)])
+    body += _section("Blocking now", blk, "No blocking right now.")
+    body += _section("Running requests (longest first)", req, "No user requests running.")
+    body += _section("Open transactions older than 1 minute", ot, "None.")
+    body += _section("tempdb now", d.get("tempdb"), "-")
+    body += _section("What sessions wait on", d.get("waits"), "Nobody is waiting.")
+    return f"[{label}] Current activity: {heads} head blocker(s), {len(req.rows)} running, {len(ot.rows)} open transaction(s)", \
+        page("Current activity", label, body, "live DMVs")
+
+
+def build_report(repo, key: str, label: str, hours: int = 6) -> tuple[str, str]:
+    if key == "window":
+        return build_window(repo, hours, label)
+    if key == "now":
+        return build_now(repo, label)
+    if key == "both":
+        t1, h1 = build_window(repo, hours, label)
+        t2, h2 = build_now(repo, label)
+        body = h2.split("<body", 1)[1].split(">", 1)[1].replace("</body></html>", "")
+        return f"[{label}] Last {hours} h + current activity", h1.replace("</body></html>", "<hr>" + body + "</body></html>")
     d = REPORT[key]
     if key in ("digest", "summary", "tempdb", "alerts"):
         sets = repo.email_preview(EMAIL_KIND[key].preview_sql)
