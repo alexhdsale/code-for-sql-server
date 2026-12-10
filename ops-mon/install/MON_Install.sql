@@ -37,7 +37,7 @@ GO
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.13.0 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.13.1 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -101,6 +101,8 @@ GO
                     rebuild (the engine does them in its next cycles), each install step prints its duration.
              5.11.1: fix Msg 102 in the initial-collection batch (EXEC parameter = expression); the release gate fails
                     when that batch did not run.
+             5.13.1: every issue in every mail (alert, daily report, summary) has a 'Diagnose + runbook' link that
+                     opens MON Editor on that server and runs usp_Diagnose, plus the SSMS command (mon.fn_DiagnoseHtml).
              5.13.0: runbooks (mon.Runbook) for every check and mon.usp_Diagnose @IssueKey - live diagnosis of any
                      warning / failure; alert mails show the next step and the diagnose command per issue.
              5.12.2: DDL from every source SQL Server already has (ddl_sources = AUTO): MON_DDL, other running XE
@@ -260,7 +262,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.13.0';
+DECLARE @version varchar(20) = '5.13.1';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -1889,6 +1891,42 @@ RETURNS nvarchar(max)
 AS
 BEGIN
     RETURN CONCAT(CONVERT(nvarchar(max), N'<span style="font-size:11px;font-weight:400;color:#6B7280">'), @html, N'</span>');
+END;
+GO
+
+/* [5.13.1] Per issue in every mail: a link that opens MON Editor on this server and runs the diagnosis
+   (monedit:// is registered by MON Editor for the current Windows user), plus the command to paste into SSMS. */
+CREATE OR ALTER FUNCTION mon.fn_UrlEncode(@v nvarchar(4000))
+RETURNS nvarchar(4000)
+AS
+BEGIN
+    IF @v IS NULL RETURN N'';
+    SET @v = REPLACE(@v, N'%', N'%25');
+    SET @v = REPLACE(@v, N' ', N'%20');
+    SET @v = REPLACE(@v, N'&', N'%26');
+    SET @v = REPLACE(@v, N'#', N'%23');
+    SET @v = REPLACE(@v, N'?', N'%3F');
+    SET @v = REPLACE(@v, N'+', N'%2B');
+    SET @v = REPLACE(@v, N'"', N'%22');
+    SET @v = REPLACE(@v, N'''', N'%27');
+    SET @v = REPLACE(@v, N'<', N'%3C');
+    SET @v = REPLACE(@v, N'>', N'%3E');
+    RETURN @v;
+END;
+GO
+
+CREATE OR ALTER FUNCTION mon.fn_DiagnoseHtml(@issue_key nvarchar(400), @database sysname)
+RETURNS nvarchar(max)
+AS
+BEGIN
+    IF @issue_key IS NULL RETURN N'';
+    DECLARE @server nvarchar(128) = ISNULL(mon.fn_Setting('server_label'), @@SERVERNAME);
+    RETURN CONCAT(CONVERT(nvarchar(max), N'<span style="font-size:11px;font-weight:400;color:#6B7280">'),
+        N'<a href="monedit://diagnose?server=', mon.fn_UrlEncode(@server), N'&amp;key=', mon.fn_UrlEncode(@issue_key),
+        CASE WHEN @database IS NOT NULL THEN CONCAT(N'&amp;db=', mon.fn_UrlEncode(@database)) END,
+        N'" style="color:#2563EB;font-weight:600;text-decoration:none">&#9654;&nbsp;Diagnose&nbsp;+&nbsp;runbook</a>',
+        N' &middot; SSMS: <code style="font-size:11px;background:#F3F4F6;padding:0 3px">EXEC OPS.mon.usp_Diagnose @IssueKey = N''',
+        mon.fn_HtmlEncode(REPLACE(@issue_key, N'''', N'''''')), N''';</code></span>');
 END;
 GO
 
@@ -6747,8 +6785,7 @@ BEGIN
                                     mon.fn_Small(REPLACE(mon.fn_OneLine(i.detail, CASE WHEN @brief = 1 THEN 400 ELSE 1200 END), N' | ', N'<br>')),
                                     /* [5.13] what to do + where to get more data */
                                     CASE WHEN rb.first_step IS NOT NULL THEN CONCAT(N'<br>', mon.fn_Small(CONCAT(N'&#9654; Next step: ', mon.fn_HtmlEncode(rb.first_step)))) END,
-                                    N'<br>', mon.fn_Small(CONCAT(N'More info: <code>EXEC OPS.mon.usp_Diagnose @IssueKey = N''',
-                                                                 mon.fn_HtmlEncode(REPLACE(i.issue_key, N'''', N'''''')), N''';</code>'))), mon.fn_SevLevel(a.severity)),
+                                    N'<br>', mon.fn_DiagnoseHtml(i.issue_key, i.database_name)), mon.fn_SevLevel(a.severity)),
                    mon.fn_Td(mon.fn_HtmlEncode(ISNULL(i.database_name, N'-')), NULL),
                    mon.fn_Td(CONCAT(mon.fn_Nw(mon.fn_FmtLocal(i.first_seen_utc, @tz)), N'<br>',
                                     mon.fn_Small(CONCAT(N'open ', mon.fn_Duration(DATEDIFF(SECOND, i.first_seen_utc, @now))))), NULL),
@@ -6791,7 +6828,7 @@ BEGIN
             SELECT TOP (15) CONCAT(N'<tr>',
                    mon.fn_Td(mon.fn_Pill(i.severity, mon.fn_SevLevel(i.severity)), NULL),
                    mon.fn_Td(mon.fn_HtmlEncode(i.category), NULL),
-                   mon.fn_Td(mon.fn_HtmlEncode(i.title), NULL),
+                   mon.fn_Td(CONCAT(mon.fn_HtmlEncode(i.title), N'<br>', mon.fn_DiagnoseHtml(i.issue_key, i.database_name)), NULL),
                    mon.fn_Td(mon.fn_Duration(DATEDIFF(SECOND, i.first_seen_utc, @now)), NULL),
                    N'</tr>')
             FROM mon.Issue AS i
@@ -7049,7 +7086,8 @@ BEGIN
                    mon.fn_Td(mon.fn_Pill(ISNULL(c.new_severity, c.old_severity), mon.fn_SevLevel(ISNULL(c.new_severity, c.old_severity))), NULL),
                    mon.fn_Td(mon.fn_HtmlEncode(i.category), NULL),
                    mon.fn_Td(CONCAT(mon.fn_HtmlEncode(i.title),
-                                    CASE WHEN i.is_muted = 1 THEN CONCAT(N' ', mon.fn_Pill(N'MUTED', 'MUTE')) END),
+                                    CASE WHEN i.is_muted = 1 THEN CONCAT(N' ', mon.fn_Pill(N'MUTED', 'MUTE')) END,
+                                    CASE WHEN i.is_active = 1 THEN CONCAT(N'<br>', mon.fn_DiagnoseHtml(i.issue_key, i.database_name)) END),
                              CASE WHEN c.change_type IN ('OPENED', 'ESCALATED') AND i.is_active = 1 THEN mon.fn_SevLevel(c.new_severity) END),
                    mon.fn_Td(CASE WHEN c.change_type = 'RESOLVED'
                                   THEN mon.fn_Nw(CONCAT(N'open ', mon.fn_Duration(DATEDIFF(SECOND, i.first_seen_utc, i.resolved_utc))))
@@ -7079,7 +7117,7 @@ BEGIN
                    mon.fn_Td(CONCAT(N'<b>', mon.fn_HtmlEncode(i.title), N'</b>',
                                     CASE WHEN i.is_muted = 1 THEN CONCAT(N' ', mon.fn_Pill(N'MUTED', 'MUTE')) END,
                                     N'<br>', mon.fn_Small(REPLACE(mon.fn_OneLine(i.detail, 600), N' | ', N'<br>')),
-                                    N'<br>', mon.fn_Small(CONCAT(N'key: ', mon.fn_HtmlEncode(i.issue_key)))),
+                                    N'<br>', mon.fn_DiagnoseHtml(i.issue_key, i.database_name)),
                              CASE WHEN i.is_muted = 0 THEN mon.fn_SevLevel(i.severity) END),
                    mon.fn_Td(mon.fn_HtmlEncode(ISNULL(i.database_name, N'-')), NULL),
                    mon.fn_Td(CONCAT(mon.fn_Duration(DATEDIFF(SECOND, i.first_seen_utc, @now)), N'<br>',
@@ -8061,7 +8099,7 @@ BEGIN
         N'<td style="padding:6px 6px;vertical-align:top;white-space:nowrap">', mon.fn_Pill(i.severity, mon.fn_SevLevel(i.severity)), N'</td>',
         N'<td style="padding:6px 6px;vertical-align:top;font-size:12px"><b>', mon.fn_HtmlEncode(i.title), N'</b>',
         CASE WHEN i.detail IS NOT NULL THEN CONCAT(N'<br><span style="color:#6B7280">', mon.fn_OneLine(i.detail, 220), N'</span>') END,
-        N'<br><span style="color:#9CA3AF;font-size:11px">key: ', mon.fn_HtmlEncode(i.issue_key), N'</span></td>',
+        N'<br>', mon.fn_DiagnoseHtml(i.issue_key, i.database_name), N'</td>',
         N'<td style="padding:6px 6px;vertical-align:top;font-size:12px;white-space:nowrap">', mon.fn_Duration(DATEDIFF(SECOND, i.first_seen_utc, @now)), N'</td>',
         N'<td style="padding:6px 6px;vertical-align:top;font-size:11px">',
         CASE WHEN i.is_muted = 1 THEN mon.fn_Pill(N'MUTED', 'MUTE')
