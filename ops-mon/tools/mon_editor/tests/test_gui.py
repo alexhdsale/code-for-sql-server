@@ -302,3 +302,23 @@ def test_reports_and_config_drift_tabs(qapp, monkeypatch):
     shot(w, qapp, "editor_drift.png")
     w.p_reports.timer.stop()
     w.close()
+
+
+def test_recent_window_and_current_activity_emails(qapp):
+    w = make_window(qapp)
+    pump(qapp, 1.0)
+    goto(w, qapp, "Emails")
+    t = w.email_tools
+    t.k_preview.setChecked(False)
+    t.e_to.setText("me@example.com")
+    t.recent("window")
+    pump(qapp, 0.8)
+    subj = w.repo.sent[-1][0]
+    assert subj.startswith("[MS-APP-PROD] Last 6 hours: 1 opened, 1 resolved") and "[TEST]" not in subj
+    t.recent("now")
+    pump(qapp, 0.8)
+    assert "Current activity: 1 head blocker" in w.repo.sent[-1][0]
+    t.recent("both")
+    pump(qapp, 0.8)
+    assert "current activity" in w.repo.sent[-1][0]
+    w.close()

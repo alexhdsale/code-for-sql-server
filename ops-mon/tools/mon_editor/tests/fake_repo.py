@@ -230,3 +230,20 @@ class FakeRepo:
 
     def live_activity(self):
         return ResultSet(["session_id", "database_name", "status", "running_s", "sql_text"], [[132, "MARKET_DW", "running", 2040, "EXEC dbo.load"]])
+
+    # -- [2.3] -------------------------------------------------------------------------------------
+    def window_data(self, hours):
+        return {"changes": ResultSet(["when", "change", "severity", "category", "database", "title"],
+                                     [["2026-11-30 09:16", "OPENED", "CRITICAL", "BLOCKING", "FrontOffice", "Blocking 14m"],
+                                      ["2026-11-30 08:02", "RESOLVED", "WARNING", "TEMPDB", "MIO_PARTY", "Version store"]]),
+                "blocking": ResultSet(["started", "state", "duration"], [["2026-11-30 09:02", "ended", "14 min"]]),
+                "jobs": ResultSet(["started", "job"], []), "deadlocks": ResultSet(["when"], []),
+                "errorlog": ResultSet(["when"], []),
+                "cpu": ResultSet(["avg SQL CPU %", "peak SQL CPU %", "peak at", "peak other CPU %", "samples"], [[22, 71, "2026-11-30 09:10", 3, 72]]),
+                "logins": ResultSet(["login"], []), "ddl": ResultSet(["when"], [])}
+
+    def now_data(self):
+        b = self.live_blocking()
+        return {"blocking": b, "requests": self.live_activity(), "open_tran": ResultSet(["session"], [[254]]),
+                "tempdb": ResultSet(["free MB"], [[51200]]), "waits": ResultSet(["wait", "tasks"], [["LCK_M_S", 1]]),
+                "cpu": ResultSet(["SQL CPU % (15 min avg)", "peak %"], [[18, 40]])}
