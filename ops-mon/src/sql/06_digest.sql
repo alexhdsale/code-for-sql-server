@@ -355,8 +355,10 @@ BEGIN
                    mon.fn_Td(CONCAT(N'<b>', mon.fn_HtmlEncode(r.database_name), N'</b>'), NULL),
                    mon.fn_Td(mon.fn_Pill(r.backup_type, CASE r.backup_type WHEN 'FULL' THEN 'INFO' ELSE 'NA' END), NULL),
                    mon.fn_Td(CONCAT(N'<b>', FORMAT(r.backup_count, N'N0'), N'</b>',
-                                    CASE WHEN r.gaps > 0 THEN mon.fn_Small(CONCAT(N'<br>', r.gaps, N' gap(s)')) END),
-                             CASE WHEN r.status = 'NONE' THEN 'CRIT' WHEN r.status = 'GAPS' THEN 'WARN' END),
+                                    CASE WHEN r.status = 'GAPS' THEN mon.fn_Small(CONCAT(N'<br>', r.open_breaks, N' open chain break(s)'))
+                                         WHEN r.chain_breaks > 0 THEN mon.fn_Small(CONCAT(N'<br>', r.chain_breaks, N' old break(s), closed by FULL'))
+                                         WHEN r.gaps > 0 THEN mon.fn_Small(CONCAT(N'<br>', r.gaps, N' slow interval(s), history')) END),
+                             CASE WHEN r.status = 'NONE' THEN 'CRIT' WHEN r.status = 'GAPS' THEN 'CRIT' END),
                    mon.fn_Td(CONCAT(FORMAT(ISNULL(r.files_total, 0), N'N0'),
                                     mon.fn_Small(CONCAT(N'<br>', FORMAT(ISNULL(r.files_24h, 0), N'N0'), N' in 24h'))), NULL),
                    mon.fn_Td(CASE WHEN r.files_on_storage IS NULL THEN mon.fn_Small(N'not declared')
@@ -377,8 +379,8 @@ BEGIN
                                             THEN CONCAT(FORMAT(r.total_bytes / 1099511627776.0, N'N1'), N' TB')
                                             ELSE CONCAT(FORMAT(r.total_bytes / 1073741824.0, N'N1'), N' GB') END), NULL),
                    mon.fn_Td(mon.fn_Pill(CASE r.status WHEN 'SHORT' THEN N'< TARGET' WHEN 'POLICY' THEN N'POLICY < TARGET'
-                                                       WHEN 'GAPS' THEN CONCAT(r.gaps, N' GAPS') ELSE r.status END,
-                                         CASE r.status WHEN 'OK' THEN 'OK' WHEN 'GAPS' THEN 'WARN' ELSE 'CRIT' END), NULL),
+                                                       WHEN 'GAPS' THEN N'CHAIN BROKEN' ELSE r.status END,
+                                         CASE r.status WHEN 'OK' THEN 'OK' ELSE 'CRIT' END), NULL),
                    N'</tr>')
             FROM mon.BackupInventoryDaily AS r
             WHERE r.snapshot_date = @snap AND r.status NOT IN ('OFF', 'N/A')
@@ -389,7 +391,7 @@ BEGIN
         ).value('(./text())[1]', 'nvarchar(max)');
         SET @body += mon.fn_Section(N'Backup retention & inventory - how many backups exist and how far back they go',
             CONCAT(N'Per database and backup type, problems first. Red = history shorter than target, no backups, or storage policy shorter than target; ',
-                   N'amber = gaps longer than 1.25 x SLA inside the target window. Target: mon.DatabaseCheck.retention_days (default ',
+                   N'CHAIN BROKEN = LOG backups do not connect (LSN) after the newest FULL: take a FULL backup. Older breaks and slow intervals are shown small, as history (nothing to fix). Target: mon.DatabaseCheck.retention_days (default ',
                    ISNULL(mon.fn_Setting('backup_retention_target_days'), N'7'), N' d). Sources: msdb, RDS native task status, ',
                    N'rds_fn_list_tlog_backup_metadata, Ola CommandLog. Full grid: EXEC OPS.mon.usp_ShowBackupRetention;',
                    CASE WHEN @n > 24 THEN CONCAT(N' More than 24 rows: only exceptions shown; ', ISNULL(@ret_ok, 0), N' rows are OK.') END),

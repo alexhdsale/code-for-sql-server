@@ -279,6 +279,47 @@ BEGIN
 END;
 GO
 
+/* [5.12.1] Configuration drift: every watched database property, its accepted baseline and its current value.
+   EXEC OPS.mon.usp_ShowConfigDrift;                 -- all databases, drift first
+   EXEC OPS.mon.usp_ShowConfigDrift @OnlyDrift = 1;  -- only what changed */
+CREATE OR ALTER PROCEDURE mon.usp_ShowConfigDrift
+    @OnlyDrift bit = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @tz nvarchar(100) = ISNULL(mon.fn_Setting('display_time_zone'), N'Eastern Standard Time');
+    SELECT b.database_name, b.property_name, b.baseline_value, c.property_value AS current_value,
+           CASE WHEN ISNULL(b.baseline_value, N'~') <> ISNULL(c.property_value, N'~') THEN 'DRIFT' ELSE 'OK' END AS status,
+           CONVERT(varchar(16), mon.fn_UtcToLocal(b.accepted_utc, @tz), 120) AS baseline_accepted, b.accepted_by,
+           CONVERT(varchar(16), mon.fn_UtcToLocal(i.first_seen_utc, @tz), 120) AS drift_seen,
+           d.login_name AS last_alter_by, CONVERT(varchar(16), mon.fn_UtcToLocal(d.event_utc, @tz), 120) AS last_alter_at,
+           d.sql_text AS last_alter_statement
+    FROM mon.DatabaseConfigBaseline AS b
+    JOIN mon.DatabaseStatus AS s ON s.database_name = b.database_name AND s.is_present = 1
+    CROSS APPLY (SELECT CASE b.property_name
+                            WHEN 'recovery_model'      THEN CONVERT(nvarchar(256), s.recovery_model)
+                            WHEN 'compatibility_level' THEN CONVERT(nvarchar(256), s.compatibility_level)
+                            WHEN 'owner_name'          THEN CONVERT(nvarchar(256), s.owner_name)
+                            WHEN 'page_verify'         THEN CONVERT(nvarchar(256), s.page_verify)
+                            WHEN 'auto_close'          THEN CONVERT(nvarchar(256), s.is_auto_close_on)
+                            WHEN 'auto_shrink'         THEN CONVERT(nvarchar(256), s.is_auto_shrink_on)
+                            WHEN 'read_only'           THEN CONVERT(nvarchar(256), s.is_read_only)
+                            WHEN 'rcsi'                THEN CONVERT(nvarchar(256), s.is_rcsi_on)
+                            WHEN 'snapshot_isolation'  THEN CONVERT(nvarchar(256), s.snapshot_isolation)
+                            WHEN 'user_access'         THEN CONVERT(nvarchar(256), s.user_access_desc)
+                        END AS property_value) AS c
+    LEFT JOIN mon.Issue AS i ON i.issue_key = CONCAT(N'DRIFT:', b.database_name, N':', b.property_name) AND i.is_active = 1
+    OUTER APPLY (SELECT TOP (1) e.login_name, e.event_utc, e.sql_text
+                 FROM mon.DdlEvent AS e
+                 WHERE e.object_type = N'DATABASE' AND e.action = 'ALTER'
+                   AND (e.object_name = b.database_name OR e.database_name = b.database_name)
+                 ORDER BY e.event_utc DESC) AS d
+    WHERE @OnlyDrift = 0 OR ISNULL(b.baseline_value, N'~') <> ISNULL(c.property_value, N'~')
+    ORDER BY CASE WHEN ISNULL(b.baseline_value, N'~') <> ISNULL(c.property_value, N'~') THEN 0 ELSE 1 END,
+             b.database_name, b.property_name;
+END;
+GO
+
 /* =============================================================================
    SECTION 13  -  SQL AGENT JOBS  (msdb; RDS-safe: only documented Agent procs)
    ============================================================================= */

@@ -494,21 +494,24 @@ BEGIN
 
             /* Retention / inventory (from the latest daily snapshot - cheap). */
             INSERT #Issue(issue_key, category, severity, is_event, database_name, title, detail)
-            SELECT CONCAT(N'RETENTION:', r.backup_type, N':', r.database_name), 'BACKUP', 'WARNING', 0, r.database_name,
+            SELECT CONCAT(N'RETENTION:', r.backup_type, N':', r.database_name), 'BACKUP',
+                   CASE WHEN r.status = 'GAPS' THEN 'CRITICAL' ELSE 'WARNING' END, 0, r.database_name,
                    CASE r.status
                         WHEN 'NONE'  THEN CONCAT(N'No ', r.backup_type, N' backups recorded: ', r.database_name)
                         WHEN 'SHORT' THEN CONCAT(r.backup_type, N' backup history only ', r.retention_days, N' of ', r.target_days,
                                                  N' days: ', r.database_name)
                         WHEN 'POLICY' THEN CONCAT(r.backup_type, N' storage lifecycle (', r.storage_days, N' d) is shorter than required retention (',
                                                   r.target_days, N' d): ', r.database_name)
-                        ELSE CONCAT(r.gaps, N' gap(s) in ', r.backup_type, N' backup chain: ', r.database_name) END,
+                        ELSE CONCAT(N'LOG backup chain broken after the last FULL (', r.open_breaks,
+                                    N' LSN break(s)) - point-in-time restore not possible until a new FULL: ', r.database_name) END,
                    CONCAT(N'Snapshot ', CONVERT(nvarchar(10), r.snapshot_date, 120), N': ', r.backup_count, N' backups, oldest ',
                           ISNULL(mon.fn_FmtLocal(r.oldest_utc, @tz), N'-'), N', newest ', ISNULL(mon.fn_FmtLocal(r.newest_utc, @tz), N'-'),
                           N', source ', ISNULL(r.source_name, N'-'),
                           N'. Target: mon.DatabaseCheck.retention_days (default setting backup_retention_target_days).')
             FROM mon.BackupInventoryDaily AS r
             WHERE r.snapshot_date = (SELECT MAX(snapshot_date) FROM mon.BackupInventoryDaily)
-              AND r.status IN ('NONE', 'SHORT', 'GAPS', 'POLICY');
+              AND r.status IN ('NONE', 'SHORT', 'GAPS', 'POLICY')
+              AND (r.status <> 'GAPS' OR ISNULL(r.open_breaks, 0) > 0);   /* [5.12.1] snapshots before 5.12.1 counted old gaps */
 
             IF EXISTS (SELECT 1 FROM #CompOk WHERE component_name = 'BACKUPS')
                AND EXISTS (SELECT 1 FROM #CompOk WHERE component_name = 'DATABASE_STATE')

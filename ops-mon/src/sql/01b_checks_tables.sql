@@ -394,6 +394,9 @@ IF COL_LENGTH(N'mon.BackupInventoryDaily', N'files_total') IS NULL
     ALTER TABLE mon.BackupInventoryDaily ADD files_total int NULL, files_24h int NULL, files_on_storage int NULL,
                                              storage_days int NULL, storage_basis varchar(20) NULL;
 GO
+IF COL_LENGTH(N'mon.BackupInventoryDaily', N'open_breaks') IS NULL       /* [5.12.1] LSN breaks in the LOG chain */
+    ALTER TABLE mon.BackupInventoryDaily ADD chain_breaks int NULL, open_breaks int NULL, last_full_utc datetime2(0) NULL;
+GO
 IF COL_LENGTH(N'mon.DatabaseStatus', N'checkdb_source') IS NULL
     ALTER TABLE mon.DatabaseStatus ADD checkdb_source varchar(20) NULL;   /* DBPROPERTY | DBINFO */
 GO
