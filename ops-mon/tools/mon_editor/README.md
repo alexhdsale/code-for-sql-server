@@ -71,6 +71,8 @@ The exe is the only tool you need: it installs OPS.mon, fixes it, deploys SQL, t
 | **Deploy SQL** tab | Script editor (open / save .sql, or *Load OPS.mon installer*), tick one or many servers, **Deploy (F9)**: GO batches like SSMS, PRINT / error messages and the last result set per server, *Stop at first error*. A local log is kept in `%APPDATA%\MON\deploy-log.txt`. |
 | **Settings** → Category **★ Important** | The ~25 settings people change most. |
 | **Secret...** (top bar) | Re-reads the server's secret from AWS now (after a rotation / expiry), shows login, host, rotation, last changed / accessed dates, KMS key; *Copy password* (clipboard cleared after 30 s) for SSMS; *Reconnect with it*; *Use another secret*. |
+| **Reports** tab (2.1) | Daily report, Daily summary, tempdb check, Pending alerts (the real mails, rendered now) and live pages: **Blocking now** (head blockers first, who waits, statements), **Activity now**, **Open issues**, **Backup retention**, **Config drift**, **DDL changes (24 h)**, **Server health**. *Auto-refresh* every 15 s – 5 min, *Save HTML*, *Open in browser*, *Email it*. |
+| **Config drift** tab (2.1) | Watched database settings (recovery model, compatibility level, owner, page verify, auto close / shrink, read only, RCSI, snapshot isolation, user access): baseline vs now, since when, who last altered the database. Intended change: select and **Accept** as the new baseline. |
 | **Help** tab (F1) | Every check: what it measures, why it matters, what to do, which setting tunes it; counters (log used %, log_reuse_wait, VLF, I/O latency, version store ...), email types, and the live settings of the connected server. |
 
 On start the editor reconnects to the last server (AWS secret / Windows logins) and the Doctor repairs what it can.
@@ -79,6 +81,6 @@ On start the editor reconnects to the last server (AWS secret / Windows logins) 
 
 ```
 pip install -r requirements.txt pytest "moto[secretsmanager]"
-python -m pytest tests            # 41 tests: script runner / GO split, bundled installer, test emails, Doctor, Deploy, DDL page, secrets (moto), server discovery (moto RDS + Secrets Manager), automatic SSO sign-in, connection string, change set / SQL, apply + conflict, parallel loads on one connection, GUI pages (offscreen)
+python -m pytest tests            # 43 tests: reports, config drift, script runner / GO split, bundled installer, test emails, Doctor, Deploy, DDL page, secrets (moto), server discovery (moto RDS + Secrets Manager), automatic SSO sign-in, connection string, change set / SQL, apply + conflict, parallel loads on one connection, GUI pages (offscreen)
 MON_SHOTS=docs_shots python -m pytest tests/test_gui.py   # also writes screenshots
 ```
