@@ -2,6 +2,10 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## 5.11.3 — 2026-12-09
+- Fix: re-running the installer in the same SSMS window printed `There is already an object named '#MailProf'` and skipped the mail_profile check. No other change; safe to run over 5.11.2.
+- New server tip: the self-test fails with `Database Mail profile - Notifications: profile not found` when Database Mail is not set up on that instance. Create the profile (or point `mail_profile` at an existing one) and re-run.
+
 ## MON Editor 1.2.0 — 2026-12-09 (no SQL change)
 - **Find servers:** finds every SQL Server RDS instance of your AWS account(s) and its login secret in Secrets Manager, and adds them to the Server list. Servers are named after their OPS.mon `server_label`. It also runs at start-up for the AWS accounts already in use, so new servers appear by themselves. Without `rds:DescribeDBInstances` it falls back to a Secrets Manager scan. Only secret names are stored, never values.
 - **No more "Your AWS SSO session has expired":** Connect and Find servers run `aws sso login` themselves when the sign-in expired (one click in the browser), then retry. No password is ever typed into MON Editor.
