@@ -247,3 +247,15 @@ class FakeRepo:
         return {"blocking": b, "requests": self.live_activity(), "open_tran": ResultSet(["session"], [[254]]),
                 "tempdb": ResultSet(["free MB"], [[51200]]), "waits": ResultSet(["wait", "tasks"], [["LCK_M_S", 1]]),
                 "cpu": ResultSet(["SQL CPU % (15 min avg)", "peak %"], [[18, 40]])}
+
+    # -- [2.4] -------------------------------------------------------------------------------------
+    def runbooks(self):
+        return ResultSet(["check_code", "title", "first_step", "steps", "fix_sql"],
+                         [["BLOCKING", "Blocking", "Find the head blocker.", "1. EXEC OPS.mon.usp_Diagnose ...", "KILL <head_session_id>;"],
+                          ["LOGUSED", "Transaction log almost full", "Find log_reuse_wait.", "1. ...", "ALTER DATABASE ..."]])
+
+    def diagnose(self, issue_key="", check="", database=""):
+        self.diagnosed = (issue_key, check, database)
+        return [ResultSet(["check_code", "database_name", "title", "first_step", "fix_template"],
+                          [["BLOCKING", database or "FrontOffice", "Blocking 14m", "Find the head blocker.", "KILL 254;"]]),
+                self.live_blocking()]

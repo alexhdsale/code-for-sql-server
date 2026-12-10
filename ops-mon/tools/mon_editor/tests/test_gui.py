@@ -258,8 +258,9 @@ def test_v2_tabs_email_doctor_ddl_deploy_help(qapp, monkeypatch):
     w.p_deploy.editor.setPlainText("SELECT @@SERVERNAME\nGO\nPRINT 'done'")
     w.p_deploy.deploy()
     pump(qapp, 0.8)
-    out = w.p_deploy.out.toPlainText()
-    assert "===== MS-APP-PROD" in out and "===== AB-PROD" in out and "2/2" in w.status_text.text()
+    out = w.p_deploy.output.messages.toPlainText()
+    assert "----- MS-APP-PROD -----" in out and "----- AB-PROD -----" in out and "2/2" in w.status_text.text()
+    assert "(1 row affected)" in out and "Completion time:" in out
     shot(w, qapp, "editor_deploy.png")
     w.close()
 
@@ -321,4 +322,53 @@ def test_recent_window_and_current_activity_emails(qapp):
     t.recent("both")
     pump(qapp, 0.8)
     assert "current activity" in w.repo.sent[-1][0]
+    w.close()
+
+
+def test_diagnose_from_issues_and_fleet(qapp, monkeypatch):
+    from mon_editor.ui import pages
+    w = make_window(qapp)
+    pump(qapp, 1.0)
+    goto(w, qapp, "Issues")
+    w.t_issues.selectRow(0)
+    pump(qapp)
+    w._diagnose()
+    pump(qapp, 0.8)
+    assert appmod.TABS[w.tabs.currentIndex()] == "Runbooks"
+    assert w.repo.diagnosed[0] == "BLOCKING:FrontOffice:254"
+    assert w.p_runbooks.results.count() == 2 and w.p_runbooks.fix.toPlainText() == "KILL 254;"
+    w.p_runbooks.to_deploy()
+    assert w.p_deploy.editor.toPlainText() == "KILL 254;"
+    shot(w, qapp, "editor_runbooks.png")
+    # fleet: every saved server, one fails to connect
+    w.cfg.profiles.append(ServerProfile(name="AB-PROD", host="ab", secret_id="/prod/ab"))
+
+    class R(FakeRepo):
+        def __init__(self, connector):
+            super().__init__()
+            if connector.profile.name == "AB-PROD":
+                raise RuntimeError("Login timeout expired")
+    monkeypatch.setattr(pages, "MonRepository", R)
+    goto(w, qapp, "Fleet")
+    w.p_fleet.run()
+    pump(qapp, 1.0)
+    rows = [w.p_fleet.m.row_dict(i) for i in range(w.p_fleet.m.rowCount())]
+    assert {r["server"]: r["status"] for r in rows} == {"AB-PROD": "ERROR", "MS-APP-PROD": "CRITICAL"}
+    shot(w, qapp, "editor_fleet.png")
+    w.close()
+
+
+def test_upgrade_button_shows_both_versions(qapp):
+    from mon_editor.features import installer_version
+    w = make_window(qapp)                      # fake server runs 5.9.0
+    assert w.b_upgrade.isVisible() and w.b_upgrade.text() == f"Upgrade OPS.mon 5.9.0 → {installer_version()}"
+    s = dict(w.summary, mon_version=installer_version())
+    w._show_upgrade(s)
+    assert not w.b_upgrade.isVisible()
+    w._show_upgrade({"not_installed": True})
+    assert w.b_upgrade.text().startswith("Install OPS.mon")
+    from mon_editor.ui.pages import InstallDialog
+    d = InstallDialog(w, "ENT-PROD", "5.9.0")
+    assert "N'ENT-PROD';" in d.preview.toPlainText() and "upgrade available" in d.findChildren(appmod.QLabel)[0].text()
+    d.close()
     w.close()
