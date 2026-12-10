@@ -93,6 +93,7 @@ BEGIN
                 IF @read_elog = 1 SET @next_elog = DATEADD(MINUTE, @elog_m, SYSUTCDATETIME());
                 EXEC mon.usp_CollectPerf;
                 EXEC mon.usp_CollectTempdb;          /* [5.8] tempdb / version store / RCSI */
+                EXEC mon.usp_CollectDdlEvents;       /* [5.12] DDL change tracking (logs its own errors) */
                 EXEC mon.usp_EvaluateIssues @Scope = 'ALL';
                 EXEC mon.usp_SendAlerts;
                 EXEC mon.usp_SetComponentStatus 'ENGINE_CYCLE', 1, @cycle_start;
@@ -192,6 +193,9 @@ BEGIN
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.RdsTask           WHERE last_collected_utc < @kcut; SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.TlogBackup        WHERE backup_file_time_utc < @kcut; SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.Notification      WHERE created_utc < @mcut;       SET @n = @@ROWCOUNT; END;
+        /* [5.12] DDL history (retention_ddl_days, default 400) and self-heal log */
+        SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.DdlEvent WHERE event_utc < DATEADD(DAY, -ISNULL(mon.fn_SettingInt('retention_ddl_days'), 400), SYSUTCDATETIME()); SET @n = @@ROWCOUNT; END;
+        SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.SelfHealLog   WHERE action_utc < @mcut;        SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.EngineRun         WHERE started_utc < @mcut;       SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.IssueMute         WHERE until_utc < @cut;         SET @n = @@ROWCOUNT; END;
         SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (5000) FROM mon.OlaCommand        WHERE start_utc < @kcut;         SET @n = @@ROWCOUNT; END;
@@ -226,6 +230,7 @@ AS
 BEGIN
     SET NOCOUNT ON;
     BEGIN TRY EXEC mon.usp_SnapshotBackupInventory;            END TRY BEGIN CATCH END CATCH;
+    BEGIN TRY EXEC mon.usp_SelfHeal @Fix = 1, @Quiet = 1;      END TRY BEGIN CATCH END CATCH;   /* [5.12] restart what stopped */
     BEGIN TRY EXEC mon.usp_EvaluateIssues @Scope = 'WATCHDOG'; END TRY BEGIN CATCH END CATCH;
     BEGIN TRY EXEC mon.usp_SendAlerts;                         END TRY BEGIN CATCH END CATCH;
     BEGIN TRY EXEC mon.usp_RunScheduledEmails;                 END TRY BEGIN CATCH END CATCH;   /* [5.6] summary + full report schedule */
