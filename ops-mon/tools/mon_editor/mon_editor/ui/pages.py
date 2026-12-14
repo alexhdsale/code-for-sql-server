@@ -1574,14 +1574,14 @@ class RunbooksPage(QWidget):
         right_top = QWidget()
         rt = QVBoxLayout(right_top)
         rt.setContentsMargins(0, 0, 0, 0)
-        rt.addWidget(self.book, 3)
+        rt.addWidget(self.book, 5)
         rt.addWidget(self.fix, 1)
         rt.addWidget(b_deploy)
         self.results = QTabWidget()
         right = QSplitter(Qt.Vertical)
         right.addWidget(right_top)
         right.addWidget(self.results)
-        right.setSizes([360, 420])
+        right.setSizes([600, 260])      # [2.6] the runbook + guide gets most of the height
         s = QSplitter(Qt.Horizontal)
         s.addWidget(self.list)
         s.addWidget(right)
@@ -1589,13 +1589,39 @@ class RunbooksPage(QWidget):
         v.addWidget(s, 1)
         self.last_sets: list[ResultSet] = []
         self.override: tuple[str, str] = ("", "")      # (check, fix template filled for the diagnosed issue)
+        self.issue: dict | None = None                 # [2.6] the issue being diagnosed
         self._load_local()
 
     def _load_local(self) -> None:
         from ..help import CHECK_GUIDE
+        from ..runbook_guides import GUIDES
         self.books = {k: {"check_code": k, "title": k, "first_step": todo, "steps": f"{what}\n\nWhy: {why}\n\nWhat to do: {todo}",
-                          "fix_sql": ""} for k, (what, why, todo) in CHECK_GUIDE.items()}
+                          "fix_sql": "", "guide": GUIDES.get(k, "")} for k, (what, why, todo) in CHECK_GUIDE.items()}
+        for k, g in GUIDES.items():
+            self.books.setdefault(k, {"check_code": k, "title": k, "first_step": "", "steps": "", "fix_sql": "", "guide": g})
         self._fill()
+
+    # [2.6] issue key -> check code when the server did not say (older OPS.mon)
+    PREFIX = (("BACKUP:FULL", "FULL"), ("BACKUP:DIFF", "DIFF"), ("BACKUP:LOG", "LOG"), ("RETENTION", "RETENTION"),
+              ("RDSTASK", "RDS_TASKS"), ("ERRLOG", "ERRORLOG"), ("JOBFAIL", "AGENT_FAIL"), ("JOBLONG", "JOB_LONG"),
+              ("JOBSLA", "JOB_SLA"), ("BLOCKING", "BLOCKING"), ("DEADLOCK", "DEADLOCK"), ("LONGQ", "LONGQ"),
+              ("OPENTRAN", "OPENTRAN"), ("LOGUSED", "LOGUSED"), ("VLF", "VLF"), ("TEMPDB", "TEMPDB"), ("CHECKDB", "CHECKDB"),
+              ("CPU", "CPU"), ("MEMGRANT", "MEMGRANTS"), ("IOLAT", "IOLAT"), ("MAIL", "MAIL"), ("OLA", "OLA_LOG"),
+              ("LOGINFAIL", "LOGIN_FAIL"), ("RESTART", "RESTART"), ("STORAGE", "STORAGE"), ("DRIFT", "DRIFT"),
+              ("QSTORE", "QSTORE"), ("FILEMAX", "FILEMAX"), ("DBSTATE", "DB_STATE"), ("CONFIG", "CONFIG"))
+
+    def check_of(self, issue: dict) -> str:
+        code = str(issue.get("check_code") or "")
+        if code:
+            return code
+        key = str(issue.get("issue_key") or "").upper().replace("_", "")
+        for p, c in self.PREFIX:
+            if key.startswith(p.replace("_", "")):
+                return c
+        return ""
+
+    def book_for(self, issue: dict) -> dict:
+        return self.books.get(self.check_of(issue), {})
 
     def load(self) -> None:
         repo = self.win.repo
@@ -1623,10 +1649,7 @@ class RunbooksPage(QWidget):
         if not it:
             return
         b = self.books.get(it.data(Qt.UserRole), {})
-        import html as _h
-        steps = _h.escape(str(b.get("steps") or "")).replace("\n", "<br>")
-        self.book.setHtml(f"<h2>{_h.escape(str(b.get('check_code')))} - {_h.escape(str(b.get('title')))}</h2>"
-                          f"<p><b>First step:</b> {_h.escape(str(b.get('first_step') or ''))}</p><p>{steps}</p>")
+        self.book.setHtml(self.book_html(b, self.issue if self.issue and self.check_of(self.issue) == b.get("check_code") else None))
         code = it.data(Qt.UserRole)
         self.fix.setPlainText(self.override[1] if self.override[0] == code and self.override[1] else str(b.get("fix_sql") or ""))
 
@@ -1636,7 +1659,43 @@ class RunbooksPage(QWidget):
                 self.list.setCurrentRow(i)
                 return
 
+    def book_html(self, b: dict, issue: dict | None = None) -> str:
+        """[2.6] Runbook page: the issue + its SSMS command, first step, steps, and the detailed how-to-resolve guide."""
+        import html as _h
+        from ..db import diagnose_command
+        from ..runbook_guides import GUIDES
+
+        def esc(x):
+            return _h.escape(str(x or "")).replace("\n", "<br>")
+        out = []
+        if issue:
+            out.append(f"<div style='background:#fff7ed;border-left:4px solid #dc2626;padding:6px 10px;margin-bottom:8px'>"
+                       f"<b>{esc(issue.get('severity'))} - {esc(issue.get('title'))}</b><br>"
+                       f"<span style='color:#555'>{esc(issue.get('database_name') or '(server)')} · key {esc(issue.get('issue_key'))}</span><br>"
+                       f"SSMS: <code>{esc(issue.get('diagnose_command') or diagnose_command(issue.get('issue_key')))}</code></div>")
+        if not b:
+            out.append("<p>No runbook for this check yet - the live diagnosis below still shows the data.</p>")
+            return "".join(out)
+        out.append(f"<h2>{esc(b.get('check_code'))} - {esc(b.get('title'))}</h2>")
+        if b.get("first_step"):
+            out.append(f"<p><b>First step:</b> {esc(b.get('first_step'))}</p>")
+        if b.get("steps"):
+            out.append(f"<h3>Steps</h3><p>{esc(b.get('steps'))}</p>")
+        guide = b.get("guide") or GUIDES.get(str(b.get("check_code")), "")
+        if guide:
+            g = esc(guide)
+            for head in ("USUAL CAUSES", "BEST FIX", "PREVENT IT", "DON&#x27;T", "DON'T"):
+                g = g.replace(head, f"<b style='color:#1e3a5f'>{head}</b>")
+            out.append(f"<h3>How to resolve it well</h3><p>{g}</p>")
+        return "".join(out)
+
     def diagnose_issue(self, issue: dict) -> None:
+        """[2.6] Double-click in Issues / mail link: open this runbook at once, then run the live diagnosis."""
+        self.issue = dict(issue)
+        code = self.check_of(issue)
+        if code:
+            self.select_check(code)
+        self.book.setHtml(self.book_html(self.books.get(code, {}), self.issue))
         self.e_key.setText(str(issue.get("issue_key") or ""))
         self.e_db.setText(str(issue.get("database_name") or ""))
         self.win.tabs.setCurrentIndex(self.win.tabs.indexOf(self))
@@ -1647,6 +1706,8 @@ class RunbooksPage(QWidget):
         if repo is None:
             return
         key, db = self.e_key.text().strip(), self.e_db.text().strip()
+        if not self.issue or str(self.issue.get("issue_key") or "") != key:
+            self.issue = {"issue_key": key, "database_name": db} if key else None
         check = "" if key else (self.list.currentItem().data(Qt.UserRole) if self.list.currentItem() else "")
         self.b_run.setEnabled(False)
         self.win.set_status("Diagnosing ...")

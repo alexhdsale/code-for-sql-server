@@ -493,7 +493,9 @@ class MainWindow(QMainWindow):
         self.m_issues = ResultModel(self.p, {"issue_id": "ID", "workflow_state": "State", "database_name": "Database",
                                              "open_minutes": "Open (min)", "first_seen": "First seen",
                                              "last_seen": "Last seen", "ack_by": "Ack by", "ack_note": "Ack note",
-                                             "issue_key": "Key", "is_event": "Event"})
+                                             "issue_key": "Key", "is_event": "Event",
+                                             "diagnose_command": "Diagnose (SSMS) - double-click = runbook",
+                                             "check_code": "Runbook"})
         self.px_issues = FilterProxy()
         self.px_issues.setSourceModel(self.m_issues)
         self.t_issues = make_table(read_only=True)
@@ -1358,8 +1360,14 @@ class MainWindow(QMainWindow):
         if not rows:
             return
         r = self.m_issues.row_dict(self.px_issues.mapToSource(rows[0]).row())
+        from ..db import diagnose_command
+        book = self.p_runbooks.book_for(r)
         txt = (f"{r.get('severity')} · {r.get('category')} · {r.get('database_name') or '(server)'} · {r.get('workflow_state')}\n"
-               f"{r.get('title')}\n\n{r.get('detail') or ''}\n\nKey: {r.get('issue_key')}   First seen: {r.get('first_seen')}   "
+               f"{r.get('title')}\n\n"
+               f"SSMS:  {r.get('diagnose_command') or diagnose_command(r.get('issue_key'))}\n"
+               + (f"Runbook {book.get('check_code')}: {book.get('first_step')}   (double-click the row = full runbook + live diagnosis)\n"
+                  if book else "Double-click the row = runbook + live diagnosis\n")
+               + f"\n{r.get('detail') or ''}\n\nKey: {r.get('issue_key')}   First seen: {r.get('first_seen')}   "
                f"Last seen: {r.get('last_seen')}")
         if r.get("ack_by"):
             txt += f"\nAcknowledged by {r.get('ack_by')}: {r.get('ack_note') or ''}"
@@ -1374,8 +1382,8 @@ class MainWindow(QMainWindow):
     def _copy_diag(self) -> None:
         r = self._selected_issue()
         if r:
-            key = str(r["issue_key"]).replace("'", "''")
-            QApplication.clipboard().setText(f"EXEC OPS.mon.usp_Diagnose @IssueKey = N'{key}';")
+            from ..db import diagnose_command
+            QApplication.clipboard().setText(diagnose_command(r["issue_key"]))
             self.set_status("Copied: EXEC OPS.mon.usp_Diagnose ... - paste it into SSMS.")
 
     def _diagnose(self) -> None:
