@@ -37,7 +37,7 @@ GO
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.13.2 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.13.3 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -101,6 +101,9 @@ GO
                     rebuild (the engine does them in its next cycles), each install step prints its duration.
              5.11.1: fix Msg 102 in the initial-collection batch (EXEC parameter = expression); the release gate fails
                     when that batch did not run.
+             5.13.3: JOB_LONG shows the live state of the job session (wait, wait_resource, direct blocker, head of the
+                     chain, both statements; mon.vw_AgentJobSessions) and fires after job_blocked_minutes (5) of blocking
+                     without a duration baseline ("Job blocked: ..."); usp_Diagnose adds the job's step commands.
              5.13.2: the tempdb collector no longer runs sys.dm_tran_top_version_generators on a big version store
                      (it reads every row version: 17+ min, ~120 M reads, ~2 GB tempdb on a busy RCSI server); ranked only
                      when the store is <= tempdb_generators_max_vs_mb, at most every tempdb_generators_every_minutes, and
@@ -266,7 +269,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.13.2';
+DECLARE @version varchar(20) = '5.13.3';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -399,6 +402,7 @@ GO
     ,('open_tran_crit_minutes',        N'60',                             'int',    'workload',   0, N'Open transaction age -> CRITICAL.')
     ,('job_duration_factor',           N'2.0',                            'decimal','jobs',       0, N'Running job elapsed > factor x 30-day median -> WARNING (2 x factor -> CRITICAL).')
     ,('job_duration_min_minutes',      N'15',                             'int',    'jobs',       0, N'Ignore job duration anomalies below this elapsed time.')
+    ,('job_blocked_minutes',           N'5',                              'int',    'jobs',       0, N'[5.13.3] A running Agent job whose session is BLOCKED this long raises the JOB_LONG issue at once (no baseline needed) and names the head blocker.')
     ,('job_duration_baseline_days',    N'30',                             'int',    'jobs',       0, N'Window for the job duration median.')
     ,('log_used_warn_pct',             N'80',                             'int',    'capacity',   0, N'Transaction log used % -> WARNING.')
     ,('log_used_crit_pct',             N'90',                             'int',    'capacity',   0, N'Transaction log used % -> CRITICAL.')
@@ -1852,12 +1856,27 @@ BEST FIX
 2. Blocked? see BLOCKING. Plan change? Query Store.', N'', N'USUAL CAUSES
 - The job waits on blocking, does much more work than usual (data volume, a missed run before), or got a worse plan.
 - Jobs whose median is ~0-1 s (data collection / logging jobs such as sp_WhoIsActive to a table, IndexOperationalStats) run long when the server is busy or the target table is large and unindexed.
+- Statistics / monitoring jobs that read metadata (OBJECT_NAME(), sys.objects, sys.indexes, sys.partitions) in a database
+  wait behind DDL or schema locks taken by application code (CREATE INDEX / TRUNCATE / ALTER / SELECT INTO inside a long
+  transaction). Since 5.13.3 the issue says "Job blocked: ..." and names the head blocker and both statements.
 BEST FIX
-1. Diagnose shows what the job''s session is doing now: its wait, blocking, and SQL.
-2. Blocked: see BLOCKING. Busy on a big table: add an index / purge the history table it writes to.
-3. Collection jobs that overlap with themselves: make the schedule less frequent or add a "skip if already running" check.
+1. Diagnose shows the job''s session now (wait type, wait_resource, direct blocker, head of the chain, both statements) and
+   the job''s step commands.
+2. Blocked by an application transaction: see BLOCKING - the job is the victim, the head blocker is the problem.
+3. Busy on a big table: add an index / purge the history table it writes to.
+4. Collection jobs that overlap with themselves: make the schedule less frequent or add a "skip if already running" check.
+MAKE A COLLECTION JOB NON-BLOCKING (pattern used by OPS.mon)
+- SET LOCK_TIMEOUT 3000 and SET DEADLOCK_PRIORITY LOW at the top; wrap each database in TRY / CATCH and on error 1222
+  skip that database for this run (log it) instead of waiting.
+- Collect IDs only from the DMV (database_id, object_id, index_id + counters) - no OBJECT_NAME() / sys.objects joins in the
+  big query. Resolve names afterwards in a separate, short step per database (with the lock timeout), or from a name cache
+  table refreshed when it can get the locks; unresolved rows keep the IDs and are filled in on the next run.
+- Query one database at a time (sys.dm_db_index_operational_stats(DB_ID(N''db''), NULL, NULL, NULL)), not all at once,
+  and store deltas between runs instead of the cumulative counters.
+- READ UNCOMMITTED / NOLOCK does not help here: metadata functions and catalog views still take schema-stability locks.
 PREVENT IT
-- Purge history tables of logging jobs; keep monitoring collectors light (OPS.mon pauses its own expensive collectors automatically).'),
+- Purge history tables of logging jobs; keep monitoring collectors light (OPS.mon pauses its own expensive collectors automatically).
+- job_blocked_minutes (default 5) raises the issue as soon as a job is blocked, without waiting for the duration baseline.'),
     (N'RDS_TASKS', N'RDS native backup / restore task failed', N'Read the task_info of rds_task_status.', N'1. EXEC msdb.dbo.rds_task_status; (or usp_Diagnose) - task_info has the error.
 2. Usual causes: S3 bucket policy, IAM role of the option group, KMS key, file already exists.', N'', N'USUAL CAUSES
 - Error text in rds_task_status: S3 access denied (IAM role, bucket policy, KMS key), wrong ARN, the database is in use (restore), or a write failure to S3 (error 18210 / 3041 "BackupVirtualDeviceFile ... Flush failure") - a network / S3 throttling problem or a backup larger than the configured file count can handle.
@@ -4331,6 +4350,8 @@ CREATE OR ALTER PROCEDURE mon.usp_SnapshotTempdbDaily
 AS
 BEGIN
     SET NOCOUNT ON;
+    SET LOCK_TIMEOUT 10000;         /* [5.13.3] */
+    SET DEADLOCK_PRIORITY LOW;
     DECLARE @tz nvarchar(100) = ISNULL(mon.fn_Setting('display_time_zone'), N'Eastern Standard Time');
     DECLARE @today date = CONVERT(date, mon.fn_UtcToLocal(SYSUTCDATETIME(), @tz));
 
@@ -4761,6 +4782,7 @@ BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT OFF;
     SET DEADLOCK_PRIORITY LOW;
+    SET LOCK_TIMEOUT 5000;          /* [5.13.3] never wait behind application locks */
     DECLARE @started datetime2(3) = SYSUTCDATETIME(), @src varchar(10), @note nvarchar(400), @err nvarchar(2000) = NULL,
             @skip_ix bit = ISNULL(mon.fn_SettingInt('ddl_ignore_index_maintenance'), 1),
             @sources nvarchar(200) = UPPER(REPLACE(ISNULL(NULLIF(LTRIM(RTRIM(mon.fn_Setting('ddl_sources'))), N''), N'AUTO'), N' ', N'')),
@@ -5155,6 +5177,67 @@ WHERE r.run_status = 1
   AND r.run_start_utc >= DATEADD(DAY, -ISNULL(mon.fn_SettingInt('job_duration_baseline_days'), 30), SYSUTCDATETIME());
 GO
 
+/* [5.13.3] Live state of every running T-SQL Agent job step: what it waits on, who blocks it (direct and head of the
+   chain) and both statements. Read-only DMVs, no locks. Used by the JOB_LONG issue and usp_Diagnose. */
+CREATE OR ALTER VIEW mon.vw_AgentJobSessions
+AS
+WITH J AS
+(
+    SELECT s.session_id,
+           TRY_CONVERT(uniqueidentifier, TRY_CONVERT(binary(16), SUBSTRING(s.program_name, CHARINDEX(N'(Job 0x', s.program_name) + 5, 34), 1)) AS job_id,
+           TRY_CONVERT(int, SUBSTRING(s.program_name, CHARINDEX(N': Step ', s.program_name) + 7,
+                       CHARINDEX(N')', s.program_name + N')', CHARINDEX(N': Step ', s.program_name) + 7)
+                       - CHARINDEX(N': Step ', s.program_name) - 7)) AS step_id
+    FROM sys.dm_exec_sessions AS s
+    WHERE s.program_name LIKE N'SQLAgent - TSQL JobStep (Job 0x%'
+),
+Edge AS
+(
+    SELECT r.session_id, r.blocking_session_id FROM sys.dm_exec_requests AS r
+    UNION ALL
+    SELECT s.session_id, 0 FROM sys.dm_exec_sessions AS s
+    WHERE NOT EXISTS (SELECT 1 FROM sys.dm_exec_requests AS r WHERE r.session_id = s.session_id)
+),
+Chain AS
+(
+    SELECT e.session_id AS job_session_id, e.session_id, e.blocking_session_id, 0 AS lvl
+    FROM Edge AS e JOIN J ON J.session_id = e.session_id
+    UNION ALL
+    SELECT c.job_session_id, e.session_id, e.blocking_session_id, c.lvl + 1
+    FROM Chain AS c JOIN Edge AS e ON e.session_id = c.blocking_session_id
+    WHERE c.blocking_session_id > 0 AND c.blocking_session_id <> c.session_id AND c.lvl < 20
+),
+Head AS
+(
+    SELECT c.job_session_id, c.session_id AS head_session_id, c.lvl AS chain_depth,
+           ROW_NUMBER() OVER (PARTITION BY c.job_session_id ORDER BY c.lvl DESC) AS rn
+    FROM Chain AS c
+)
+SELECT J.session_id, J.job_id, jb.name AS job_name, J.step_id,
+       r.status, r.command, r.start_time, r.wait_type, r.wait_time AS wait_ms, r.wait_resource,
+       NULLIF(r.blocking_session_id, 0) AS blocking_session_id,
+       CASE WHEN h.chain_depth > 0 THEN h.head_session_id END AS head_blocker_session_id,
+       hs.login_name AS head_login, hs.host_name AS head_host, hs.program_name AS head_program, hs.status AS head_status,
+       hs.open_transaction_count AS head_open_tran,
+       LEFT(REPLACE(REPLACE(ISNULL(SUBSTRING(jt.text, r.statement_start_offset / 2 + 1,
+                 (CASE WHEN r.statement_end_offset = -1 THEN DATALENGTH(jt.text) ELSE r.statement_end_offset END
+                  - r.statement_start_offset) / 2 + 1), jt.text), NCHAR(13), N' '), NCHAR(10), N' '), 1000) AS job_sql,
+       CASE WHEN h.chain_depth > 0 THEN LEFT(REPLACE(REPLACE(COALESCE(
+                 SUBSTRING(ht.text, hr.statement_start_offset / 2 + 1,
+                     (CASE WHEN hr.statement_end_offset = -1 THEN DATALENGTH(ht.text) ELSE hr.statement_end_offset END
+                      - hr.statement_start_offset) / 2 + 1), ht.text, hct.text), NCHAR(13), N' '), NCHAR(10), N' '), 1000) END AS head_sql
+FROM J
+LEFT JOIN msdb.dbo.sysjobs AS jb ON jb.job_id = J.job_id
+LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = J.session_id
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS jt
+LEFT JOIN Head AS h ON h.job_session_id = J.session_id AND h.rn = 1
+LEFT JOIN sys.dm_exec_sessions AS hs ON hs.session_id = h.head_session_id AND h.chain_depth > 0
+LEFT JOIN sys.dm_exec_requests AS hr ON hr.session_id = h.head_session_id AND h.chain_depth > 0
+OUTER APPLY sys.dm_exec_sql_text(hr.sql_handle) AS ht
+LEFT JOIN sys.dm_exec_connections AS hc ON hc.session_id = h.head_session_id AND h.chain_depth > 0 AND hr.session_id IS NULL
+OUTER APPLY sys.dm_exec_sql_text(hc.most_recent_sql_handle) AS hct;
+GO
+
 CREATE OR ALTER VIEW mon.vw_JobHealth
 AS
 SELECT p.job_id, p.job_name, p.job_type, p.max_hours_since_success,
@@ -5287,6 +5370,7 @@ BEGIN
             @ot_crit int        = ISNULL(mon.fn_SettingInt('open_tran_crit_minutes'), 60),
             @jd_factor decimal(9,2) = ISNULL(TRY_CONVERT(decimal(9,2), mon.fn_Setting('job_duration_factor')), 2.0),
             @jd_min int         = ISNULL(mon.fn_SettingInt('job_duration_min_minutes'), 15),
+            @jb_min int         = ISNULL(mon.fn_SettingInt('job_blocked_minutes'), 5),
             @log_warn int       = ISNULL(mon.fn_SettingInt('log_used_warn_pct'), 80),
             @log_crit int       = ISNULL(mon.fn_SettingInt('log_used_crit_pct'), 90),
             @st_warn int        = ISNULL(mon.fn_SettingInt('storage_free_warn_pct'), 15),
@@ -5641,19 +5725,60 @@ BEGIN
             BEGIN CATCH
             END CATCH;
 
+            /* [5.13.3] live state of each running job session: wait, direct blocker, head of the chain, both statements */
+            CREATE TABLE #JobNow(job_id uniqueidentifier, session_id int, step_id int, wait_type nvarchar(60), wait_ms bigint,
+                                 wait_resource nvarchar(256), blocking_session_id int, head_session_id int, head_login nvarchar(128),
+                                 head_host nvarchar(128), head_program nvarchar(128), head_status nvarchar(30), head_open_tran int,
+                                 job_sql nvarchar(1000), head_sql nvarchar(1000));
+            BEGIN TRY
+                INSERT #JobNow
+                SELECT a.job_id, a.session_id, a.step_id, a.wait_type, a.wait_ms, a.wait_resource, a.blocking_session_id,
+                       a.head_blocker_session_id, a.head_login, a.head_host, a.head_program, a.head_status, a.head_open_tran,
+                       a.job_sql, a.head_sql
+                FROM mon.vw_AgentJobSessions AS a
+                WHERE a.job_id IS NOT NULL;
+            END TRY
+            BEGIN CATCH
+                /* live state is a bonus: the duration check still works without it */
+            END CATCH;
+
             INSERT #Issue(issue_key, category, severity, is_event, title, detail)
             SELECT CONCAT(N'JOBLONG:', r.job_id, N':', CONVERT(nvarchar(19), r.start_utc, 126)), 'AGENT',
-                   CASE WHEN DATEDIFF(SECOND, r.start_utc, @now) > b.median_s * @jd_factor * 2 THEN 'CRITICAL' ELSE 'WARNING' END, 0,
-                   CONCAT(N'Job running long: ', j.name, N' (', mon.fn_Duration(DATEDIFF(SECOND, r.start_utc, @now)),
-                          N' vs median ', mon.fn_Duration(CONVERT(bigint, b.median_s)), N')'),
-                   CONCAT(N'Started ', mon.fn_FmtLocal(r.start_utc, @tz), N'; median of ', b.successful_runs,
-                          N' successful runs; threshold ', @jd_factor, N'x median. Possibly hung or blocked (see BLOCKING).')
+                   CASE WHEN n.blocked = 1 AND n.wait_ms >= @blk_min * 60000 THEN 'CRITICAL'
+                        WHEN b.median_s IS NOT NULL AND DATEDIFF(SECOND, r.start_utc, @now) > b.median_s * @jd_factor * 2 THEN 'CRITICAL'
+                        ELSE 'WARNING' END, 0,
+                   LEFT(CONCAT(CASE WHEN n.blocked = 1 THEN N'Job blocked: ' ELSE N'Job running long: ' END, j.name,
+                          N' (', mon.fn_Duration(DATEDIFF(SECOND, r.start_utc, @now)),
+                          CASE WHEN b.median_s IS NOT NULL THEN CONCAT(N' vs median ', mon.fn_Duration(CONVERT(bigint, b.median_s))) END, N')',
+                          CASE WHEN n.blocked = 1 THEN CONCAT(N' - waits ', mon.fn_Duration(n.wait_ms / 1000), N' on ', n.wait_type,
+                                    N', blocked by session ', n.blocking_session_id,
+                                    CASE WHEN n.head_session_id <> n.blocking_session_id THEN CONCAT(N' (head ', n.head_session_id, N')') END) END), 400),
+                   LEFT(CONCAT(N'Started ', mon.fn_FmtLocal(r.start_utc, @tz),
+                          CASE WHEN b.median_s IS NOT NULL THEN CONCAT(N'; median of ', b.successful_runs, N' successful runs; threshold ',
+                                                                       @jd_factor, N'x median.') ELSE N'.' END,
+                          CASE WHEN n.session_id IS NOT NULL THEN CONCAT(
+                               N' | NOW: session ', n.session_id, N' step ', ISNULL(CONVERT(nvarchar(10), n.step_id), N'?'),
+                               CASE WHEN n.wait_type IS NOT NULL THEN CONCAT(N', wait ', n.wait_type, N' ', mon.fn_Duration(n.wait_ms / 1000),
+                                                                             N' on ', ISNULL(n.wait_resource, N'?')) ELSE N', running' END,
+                               CASE WHEN n.blocked = 1 THEN CONCAT(
+                                    N' | BLOCKED BY session ', n.blocking_session_id,
+                                    N' | HEAD BLOCKER: session ', n.head_session_id, N' (', ISNULL(n.head_login, N'?'), N'@', ISNULL(n.head_host, N'?'),
+                                    N', ', ISNULL(n.head_program, N'?'), N', status=', ISNULL(n.head_status, N'?'),
+                                    N', open_tran=', ISNULL(CONVERT(nvarchar(10), n.head_open_tran), N'?'), N')',
+                                    N' | Head SQL: ', ISNULL(n.head_sql, N'(not available)')) END,
+                               N' | Job SQL: ', ISNULL(n.job_sql, N'(not available)'))
+                          ELSE N' Possibly hung or blocked (see BLOCKING).' END), 4000)
             FROM #Running AS r
             JOIN msdb.dbo.sysjobs AS j ON j.job_id = r.job_id
-            JOIN mon.vw_JobDurationBaseline AS b ON b.job_id = r.job_id AND b.successful_runs >= 3
+            LEFT JOIN mon.vw_JobDurationBaseline AS b ON b.job_id = r.job_id AND b.successful_runs >= 3
+            OUTER APPLY (SELECT TOP (1) x.*, CONVERT(bit, CASE WHEN x.blocking_session_id > 0 THEN 1 ELSE 0 END) AS blocked
+                         FROM #JobNow AS x WHERE x.job_id = r.job_id
+                         ORDER BY CASE WHEN x.blocking_session_id > 0 THEN 0 ELSE 1 END, x.wait_ms DESC) AS n
             WHERE j.name NOT LIKE N'MON - %'
-              AND DATEDIFF(SECOND, r.start_utc, @now) >= @jd_min * 60
-              AND DATEDIFF(SECOND, r.start_utc, @now) > b.median_s * @jd_factor;
+              AND (   (b.median_s IS NOT NULL
+                       AND DATEDIFF(SECOND, r.start_utc, @now) >= @jd_min * 60
+                       AND DATEDIFF(SECOND, r.start_utc, @now) > b.median_s * @jd_factor)
+                   OR (n.blocked = 1 AND n.wait_ms >= @jb_min * 60000));
 
             /* Ola Hallengren CommandLog failures (one issue per failed command, event). */
             INSERT #Issue(issue_key, category, severity, is_event, database_name, title, detail, event_utc)
@@ -9826,6 +9951,17 @@ BEGIN
         END
         ELSE IF @Check IN ('AGENT_FAIL', 'JOB_SLA', 'JOB_LONG')
         BEGIN
+            /* [5.13.3] running jobs right now: wait, blocker, head blocker, both statements */
+            DECLARE @job uniqueidentifier = TRY_CONVERT(uniqueidentifier, SUBSTRING(@IssueKey, CHARINDEX(N':', @IssueKey + N':') + 1, 36));
+            SELECT a.job_name, a.session_id, a.step_id, a.status, a.wait_type, a.wait_ms / 1000 AS wait_s, a.wait_resource,
+                   a.blocking_session_id, a.head_blocker_session_id, a.head_login, a.head_host, a.head_program, a.head_status,
+                   a.head_open_tran, a.head_sql, a.job_sql, a.start_time
+            FROM mon.vw_AgentJobSessions AS a
+            WHERE @job IS NULL OR a.job_id = @job
+            ORDER BY CASE WHEN a.blocking_session_id IS NOT NULL THEN 0 ELSE 1 END, a.wait_ms DESC;
+            IF @job IS NOT NULL
+                SELECT s.step_id, s.step_name, s.subsystem, s.database_name, LEFT(s.command, 4000) AS command
+                FROM msdb.dbo.sysjobsteps AS s WHERE s.job_id = @job ORDER BY s.step_id;
             SELECT TOP (30) j.name AS job_name, h.step_id, h.step_name, msdb.dbo.agent_datetime(h.run_date, h.run_time) AS run_at,
                    h.run_duration, CASE h.run_status WHEN 0 THEN 'FAILED' WHEN 1 THEN 'OK' WHEN 3 THEN 'CANCELLED' ELSE 'OTHER' END AS outcome,
                    LEFT(h.message, 2000) AS message
@@ -10038,7 +10174,7 @@ BEGIN
                  (N'mon.usp_SendTempdbReport'), (N'mon.usp_RunTempdbReport'), (N'mon.FileStatsRecent'), (N'mon.usp_SetRcsiCutover'), (N'mon.usp_ShowTempdb'),
                  (N'mon.DdlEvent'), (N'mon.usp_CollectDdlEvents'), (N'mon.usp_ShowDdlEvents'), (N'mon.usp_EnsureDdlCapture'), (N'mon.SelfHealLog'), (N'mon.usp_SelfHeal'), (N'mon.usp_ShowConfigDrift'),
                  (N'mon.usp_SaveDdlEvents'), (N'mon.usp_SnapshotObjects'), (N'mon.ObjectSnapshot'),
-                 (N'mon.Runbook'), (N'mon.usp_Diagnose')) AS r(n);
+                 (N'mon.Runbook'), (N'mon.usp_Diagnose'), (N'mon.vw_AgentJobSessions')) AS r(n);
 
     /* 2. Every view in [mon] binds (cheap, no side effects) */
     DECLARE v CURSOR LOCAL FAST_FORWARD FOR
