@@ -1,0 +1,267 @@
+"""[5.13.2] Detailed "how to resolve it well" guides per check: usual causes, the best fix, how to prevent it, and what
+not to do. Stored in mon.Runbook.guide (src/sql/01d_runbooks.sql), shown by usp_Diagnose, the Runbooks tab and the docs.
+Edit here, then: python build/gen_runbooks.py && python build/build_install.py"""
+
+GUIDES = {
+"FULL": """USUAL CAUSES
+- The backup job is disabled, failed, or its schedule was changed; on RDS the native backup task failed (S3 permission, KMS key, bucket policy, full disk on the S3 side is not possible - look at the task message).
+- A new database was created and nobody added it to the backup job (Ola @Databases = 'USER_DATABASES' picks it up, a hard-coded list does not).
+- The backup runs but takes longer than the window (database grew) and the next one is skipped.
+BEST FIX
+1. Run the diagnosis: it shows the last FULL, the RDS task status and its error text.
+2. Fix the cause shown (IAM role / option group SQLSERVER_BACKUP_RESTORE, S3 ARN, KMS key) and start a FULL now.
+3. Large database: use more files (RDS @number_of_files, Ola @NumberOfFiles) and COMPRESSION so it fits the window.
+PREVENT IT
+- Back up USER_DATABASES, never a fixed list. Alert on job failure (AGENT_FAIL is on by default).
+- RDS: keep automated backups (retention > 0) as the safety net next to native backups.
+DON'T
+- Don't switch the check off to silence it; set Full backup = OFF only for databases that truly need no backup.""",
+
+"DIFF": """USUAL CAUSES
+- The strategy is FULL + LOG (RDS automated backups) and DIFF was never planned - then the check should be off.
+- The DIFF job failed or was disabled; a FULL taken WITH COPY_ONLY does not reset the differential base.
+BEST FIX
+- No DIFF in your strategy: diff_backup_enabled = 0. Otherwise run the DIFF job and fix its failure.
+PREVENT IT
+- Big databases with few changes: FULL weekly + DIFF daily + LOG every 5-15 minutes keeps restores short.""",
+
+"LOG": """USUAL CAUSES
+- The log backup job stopped, is blocked behind a long FULL backup of the same database, or failed (path, S3, permissions).
+- RDS: the log backup is done by automated backups every 5 minutes - "overdue" usually means backup retention = 0 or the instance was busy restoring / modifying.
+- Many databases overdue at the same minute = one shared job did not run (look at the job, not the databases).
+- Chain broken: recovery model was switched to SIMPLE and back, or someone took a log backup to an unknown place.
+BEST FIX
+1. Diagnose shows the last log backups and how they were found (MSDB / DMV_LOG_STATS).
+2. Run the log backup job now; if it is blocked by a FULL, let the FULL finish (log backups can run during a FULL since 2005, but not two log backups at once).
+3. Chain broken: take a FULL now, then log backups continue.
+PREVENT IT
+- Separate jobs for FULL and LOG; LOG every 5-15 minutes; alert on job failure.
+- Never back up the log to NUL / an ad-hoc folder in production.
+DON'T
+- Don't switch to SIMPLE recovery to "fix" log growth on a database that needs point-in-time restore.""",
+
+"RETENTION": """USUAL CAUSES
+- GAPS: the LOG chain is broken after the newest FULL (SIMPLE <-> FULL switch, missing log file, out-of-band log backup).
+- SHORT: new database, or the cleanup (Ola @CleanupTime, S3 lifecycle rule) deletes files sooner than the target.
+- POLICY: the declared retention of the storage is shorter than the database target.
+BEST FIX
+- GAPS: take a FULL now - point-in-time restore is impossible across the gap until then.
+- SHORT / POLICY: align the cleanup / S3 lifecycle with the target, or lower the target on purpose (Databases tab).
+PREVENT IT
+- One owner for retention: the S3 lifecycle rule and @CleanupTime should be written down next to the target.""",
+
+"CHECKDB": """USUAL CAUSES
+- The integrity job is disabled, fails on one database (offline / restoring) and stops, or was moved off the schedule after it ran too long.
+BEST FIX
+- Run the Ola IntegrityCheck job (or DBCC CHECKDB WITH PHYSICAL_ONLY on very large databases during the week, full CHECKDB on the weekend).
+- Corruption found: STOP. Do not run REPAIR_ALLOW_DATA_LOSS. Find the newest clean backup, restore it side by side, and compare; open an AWS / Microsoft case.
+PREVENT IT
+- Weekly CHECKDB per database; on RDS restore a snapshot to a test instance and check it there to keep the I/O off production.""",
+
+"LOGUSED": """USUAL CAUSES (log_reuse_wait_desc tells which)
+- LOG_BACKUP: log backups are not running - see LOG.
+- ACTIVE_TRANSACTION: one open transaction (often an application session left open, or a huge DELETE / UPDATE / index rebuild).
+- REPLICATION / AVAILABILITY_REPLICA: CDC, replication or a secondary is behind.
+BEST FIX
+1. Diagnose lists the oldest transaction with login, host, program and its SQL.
+2. ACTIVE_TRANSACTION: ask the owner to commit; KILL only after agreement - the rollback can take as long as the work done.
+3. Big batch jobs: change them to commit in chunks (e.g. DELETE TOP (5000) ... in a loop).
+4. If the disk is about to fill: add log space first (grow the file / RDS storage), then fix the cause.
+PREVENT IT
+- Fixed log growth (1-8 GB), log backups every 5-15 minutes, chunked batch jobs, alert on OPENTRAN.
+DON'T
+- Don't shrink the log while the cause is active, and don't switch to SIMPLE on production.""",
+
+"VLF": """USUAL CAUSES
+- Log grew in many small steps (percent growth or 1 MB / 64 MB growth) - thousands of VLFs slow down recovery, restore and log backups.
+BEST FIX
+- Quiet window: log backup, DBCC SHRINKFILE (log) to a small size, then grow it back in 8 GB steps to the size it needs, and set FILEGROWTH to a fixed 1-8 GB.
+PREVENT IT
+- Size the log once for the biggest batch (index maintenance) instead of letting it autogrow.""",
+
+"FILEMAX": """USUAL CAUSES
+- A data or log file has a MAXSIZE set and is close to it; growth will fail with error 1105 / 9002.
+BEST FIX
+- Raise MAXSIZE (or UNLIMITED) if the disk / RDS storage allows it, or add a file to the filegroup.
+- Find what grows: large tables, a runaway log (see LOGUSED).
+PREVENT IT
+- Use MAXSIZE only on purpose and track growth per month (Backup retention / database size history).""",
+
+"DRIFT": """USUAL CAUSES
+- Someone changed a database option (recovery model, auto close / shrink, compatibility level, RCSI, Query Store) - by hand, a deployment, or a restore.
+BEST FIX
+1. DDL changes tab / Config drift tab: who, when, from which host.
+2. Intended: accept it (Config drift tab) so it becomes the new baseline. Not intended: change it back.
+PREVENT IT
+- Database options in source control and deploy scripts; limit ALTER DATABASE rights.""",
+
+"CONFIG": """USUAL CAUSES
+- A server or database setting differs from best practice: AUTO_SHRINK / AUTO_CLOSE on, PAGE_VERIFY not CHECKSUM, MAXDOP / cost threshold left at defaults, old compatibility level.
+BEST FIX
+- The diagnosis shows the setting and the recommended value; change it in a maintenance window (compatibility level and MAXDOP change query plans - test first).
+PREVENT IT
+- Build new servers from a checked template (RDS parameter group).""",
+
+"QSTORE": """USUAL CAUSES
+- Query Store reached MAX_STORAGE_SIZE_MB and switched to READ_ONLY; plan forcing still works but no new data is captured.
+BEST FIX
+- Raise MAX_STORAGE_SIZE_MB (1-4 GB is normal), set SIZE_BASED_CLEANUP_MODE = AUTO and a shorter STALE_QUERY_THRESHOLD_DAYS, then set OPERATION_MODE = READ_WRITE.
+PREVENT IT
+- QUERY_CAPTURE_MODE = AUTO (not ALL) on busy OLTP databases.""",
+
+"BLOCKING": """USUAL CAUSES
+- The head blocker is in an open transaction doing nothing (status sleeping, open_tran > 0): an application that did not commit, or an SSMS window left open.
+- A long write (big DELETE / UPDATE, index rebuild) holds locks that readers need. With RCSI readers are not blocked by writers - then the waits are writer vs writer or schema locks.
+- Application locks (sp_getapplock) and schema locks (LCK_M_SCH_S / SCH_M) on temp tables or during DDL serialize work by design - the "blocking" is the application queueing itself.
+BEST FIX
+1. Diagnose shows the chain: head session, its login / host / program, open transaction age and SQL.
+2. Sleeping head with an old transaction: contact the owner; KILL only after agreement (rollback takes time).
+3. Running head: let it finish if it will soon; otherwise find why it is slow (missing index, scan) and fix the statement.
+4. sp_getapplock / LCK_M_SCH_S in tempdb: a process holds an exclusive app lock (e.g. @LockOwner = 'Session', @LockTimeout = -1 waits forever). Ask the team to use @LockOwner = 'Transaction', a finite @LockTimeout, and to release the lock (sp_releaseapplock) in a CATCH block.
+PREVENT IT
+- Short transactions, chunked batch jobs, indexes for the WHERE of UPDATE / DELETE, RCSI for read-heavy databases, a lock timeout in the application.
+- Raise blocking_alert_minutes for known batch windows instead of muting the check.""",
+
+"LONGQ": """USUAL CAUSES
+- A plan regression (new plan after statistics update / recompile), a missing index, parameter sniffing, or blocking.
+BEST FIX
+- Diagnose shows the statement, its wait and the plan handle. Compare with Query Store: if an older plan was faster, force it (sp_query_store_force_plan) and fix the root cause later.
+- Waiting on locks: see BLOCKING. Waiting on memory: see MEMGRANTS.
+PREVENT IT
+- Query Store on, statistics maintenance, review of new deployments' top queries.""",
+
+"OPENTRAN": """USUAL CAUSES
+- A session started a transaction and never committed: application connection pooling bug, an SSMS window with BEGIN TRAN, an interactive tool.
+- It blocks log reuse (LOGUSED) and version-store cleanup (TEMPDB with RCSI / snapshot).
+BEST FIX
+- Diagnose shows the session, host, program and last SQL. Ask the owner to commit / close; KILL after agreement.
+PREVENT IT
+- SET XACT_ABORT ON in procedures; no implicit transactions in tools; alert threshold vs_tran_warn_minutes.""",
+
+"DEADLOCK": """USUAL CAUSES
+- Two code paths update the same tables in opposite order, or an UPDATE / DELETE scans because of a missing index and locks more rows than needed.
+BEST FIX
+- Diagnose shows the deadlock graph (victim, both statements, resources). Fix the order of access or add the index the scan needs; RCSI removes reader / writer deadlocks.
+- The application must retry error 1205.
+PREVENT IT
+- Same table order in all procedures; short transactions; covering indexes for foreign-key lookups.""",
+
+"DEADLOCK_STORM": """USUAL CAUSES
+- A new release or a batch job colliding with OLTP traffic; usually one pair of statements repeated many times.
+BEST FIX
+- Group the graphs by statement (diagnosis); fix the top pair first. Short term: move the batch job or lower its batch size.""",
+
+"IOLAT": """USUAL CAUSES
+- Storage at its IOPS / throughput limit (RDS gp2 burst credits exhausted, gp3 / io1 provisioned too low), big scans, backups or CHECKDB at the same time as load.
+BEST FIX
+- Diagnose shows latency per file and the top I/O statements. Tune the top readers (indexes), move heavy jobs off peak, and check CloudWatch (ReadIOPS, WriteIOPS, BurstBalance, DiskQueueDepth).
+- Persistently at the limit: gp3 with more IOPS / throughput or io2.
+PREVENT IT
+- Spread maintenance windows; watch BurstBalance; tempdb on its own fast storage where possible.""",
+
+"DB_STATE": """USUAL CAUSES
+- RESTORING (a restore is running or stopped half way), RECOVERING after a restart (big log), SUSPECT / RECOVERY_PENDING (file missing, disk full, corruption), OFFLINE on purpose.
+BEST FIX
+- RECOVERING: wait, watch the error log for progress. RECOVERY_PENDING: check disk space and file paths. SUSPECT: restore from backup - EMERGENCY mode repair is the last resort.
+- Intended OFFLINE: set Monitored = OFF for that database.""",
+
+"AGENT_FAIL": """USUAL CAUSES
+- The step's error is in the job history (permissions, missing object after a deployment, timeout, deadlock victim, linked server down).
+- A test or retired job that nobody owns any more keeps failing for months.
+BEST FIX
+1. Diagnose shows the failed steps with the full message.
+2. Fix and rerun; for transient errors add step retries (retry_attempts / retry_interval).
+3. Old / test jobs (e.g. _test_job): disable or delete them - then the issue resolves. Or mute the issue with a reason.
+PREVENT IT
+- Every job has an owner and a notification; review failing jobs weekly.""",
+
+"JOB_SLA": """USUAL CAUSES
+- A maintenance job (backup, integrity, index) is disabled, has no schedule, or did not run within its SLA window.
+BEST FIX
+- Enable / reschedule the job, or adjust the SLA in the Server checks tab if the schedule changed on purpose.""",
+
+"JOB_LONG": """USUAL CAUSES
+- The job waits on blocking, does much more work than usual (data volume, a missed run before), or got a worse plan.
+- Jobs whose median is ~0-1 s (data collection / logging jobs such as sp_WhoIsActive to a table, IndexOperationalStats) run long when the server is busy or the target table is large and unindexed.
+BEST FIX
+1. Diagnose shows what the job's session is doing now: its wait, blocking, and SQL.
+2. Blocked: see BLOCKING. Busy on a big table: add an index / purge the history table it writes to.
+3. Collection jobs that overlap with themselves: make the schedule less frequent or add a "skip if already running" check.
+PREVENT IT
+- Purge history tables of logging jobs; keep monitoring collectors light (OPS.mon pauses its own expensive collectors automatically).""",
+
+"RDS_TASKS": """USUAL CAUSES
+- Error text in rds_task_status: S3 access denied (IAM role, bucket policy, KMS key), wrong ARN, the database is in use (restore), or a write failure to S3 (error 18210 / 3041 "BackupVirtualDeviceFile ... Flush failure") - a network / S3 throttling problem or a backup larger than the configured file count can handle.
+- Several databases failing in the same minute = one shared cause (role, bucket, network), not per-database problems.
+BEST FIX
+1. Diagnose shows the task id, its % complete and the full task_info message.
+2. Access / KMS errors: check the option group (SQLSERVER_BACKUP_RESTORE) role and its policy on the bucket and key.
+3. 18210 / 3041 write failure: rerun the backup with @number_of_files = 4-10 (smaller parts per file), check S3 request throttling, and avoid many large backups at the same minute.
+4. Rerun the task; the issue resolves when a newer task for the database succeeds.
+PREVENT IT
+- Stagger native backups; multi-file backups for databases > 100 GB; one alert per failed task (the matching error log lines are the same event).""",
+
+"ERRORLOG": """USUAL CAUSES
+- Severity 16+ messages: backup failures (18210, 3041 - usually the same event as a failed backup task), I/O errors (823 / 824 / 825 - treat as urgent), memory or tempdb errors (701, 1105, 9002).
+BEST FIX
+- 18210 / 3041: see RDS_TASKS / LOG / FULL - fix the backup and the error log entries stop.
+- 823 / 824 / 825: run CHECKDB on the database at once and check the storage.
+- 9002 / 1105: see LOGUSED / FILEMAX / STORAGE.
+PREVENT IT
+- Known harmless messages: Issues tab > Mute ... with a reason, so real errors stand out.""",
+
+"LOGIN_FAIL": """USUAL CAUSES
+- An application with an old password after a secret rotation, a disabled / dropped login, a wrong default database, or someone guessing passwords.
+BEST FIX
+- Diagnose shows the login, client IP and state. State 8 = wrong password, 5 = unknown login, 38 / 40 = default database missing. Fix the application's secret or the login.
+- Unknown source IPs with many logins: tighten the security group and tell security.""",
+
+"CPU": """USUAL CAUSES
+- A few expensive statements (scans, plan regression), a parallel batch job, or too many compiles; on RDS also an undersized instance class.
+BEST FIX
+- Diagnose shows top CPU statements now and from Query Store. Tune the top one first (index / rewrite / force a good plan).
+- Check MAXDOP and cost threshold for parallelism (50 is a good start).
+PREVENT IT
+- Review new releases' top queries; keep statistics current.""",
+
+"MEMGRANTS": """USUAL CAUSES
+- Queries asking for big memory grants (large sorts / hashes, bad row estimates) wait on RESOURCE_SEMAPHORE.
+BEST FIX
+- Diagnose lists the waiting queries and their requested grant. Fix estimates (statistics, avoid table variables / functions on columns), add indexes that remove sorts; SQL 2019+ memory grant feedback helps over time.
+- Short term: Resource Governor REQUEST_MAX_MEMORY_GRANT_PERCENT for the offending workload.""",
+
+"TEMPDB": """USUAL CAUSES
+- Version store (RCSI / snapshot) kept alive by one old transaction - the diagnosis shows it.
+- One session with big temp tables / spills (sorts, hashes) - shown as top consumer.
+- Monitoring that reads the whole version store (sys.dm_tran_top_version_generators, sys.dm_tran_version_store): on a large version store it reads millions of pages and spills into tempdb itself. OPS.mon 5.13.2 ranks generators only when the version store is <= tempdb_generators_max_vs_mb and pauses itself if it is slow.
+BEST FIX
+1. Version store: end the old transaction (OPENTRAN); the store is cleaned up within a minute.
+2. Session: fix its statement (spill = bad estimate / missing index) or move it off peak.
+3. Add tempdb space only after the cause is known.
+PREVENT IT
+- Equal-size tempdb files (1 per core up to 8), fixed growth, short transactions on RCSI databases.""",
+
+"STORAGE": """USUAL CAUSES
+- Data growth, a log that cannot be reused (LOGUSED), forgotten backup files on local disk, tempdb growth.
+BEST FIX
+- RDS: enable storage autoscaling or modify allocated storage (it takes effect online but only once per 6 hours).
+- Find the biggest files / tables (diagnosis) and purge or archive old data.""",
+
+"RESTART": """USUAL CAUSES
+- RDS maintenance window patching, Multi-AZ failover, instance class change, or a crash (look for a stack dump / 17066 in the error log).
+BEST FIX
+- Check RDS events (console / CloudWatch) for the reason; after a failover check that jobs, logins and linked servers work on the new primary.
+PREVENT IT
+- Put the RDS maintenance window in a quiet time and announce it.""",
+
+"MAIL": """USUAL CAUSES
+- SMTP credentials expired / rotated, the SES identity not verified, port 587 blocked, or the Database Mail profile was renamed.
+BEST FIX
+- Diagnose shows sysmail_event_log. Fix the account (Emails tab, Database Mail setup) and send a test mail.
+- Messages sent while mail was broken are not resent - check the Issues tab.""",
+
+"OLA_LOG": """USUAL CAUSES
+- An index / statistics / backup command in Ola's CommandLog failed: lock timeout, deadlock victim, a dropped object, or not enough log space.
+BEST FIX
+- Ola CommandLog tab shows the command and error. Lock timeouts: run IndexOptimize in a quieter window or with @LockTimeout and @TimeLimit. Log space: see LOGUSED.""",
+}

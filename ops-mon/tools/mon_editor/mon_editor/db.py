@@ -365,6 +365,31 @@ ORDER BY CASE severity WHEN 'CRITICAL' THEN 0 WHEN 'WARNING' THEN 1 ELSE 2 END,
          CASE workflow_state WHEN 'NEW' THEN 0 ELSE 1 END, first_seen_utc;
 """
 
+# [2.6] + check_code (runbook) and the ready-to-paste usp_Diagnose command per issue
+SQL_ISSUES_RB = r"""
+SET NOCOUNT ON;
+DECLARE @tz nvarchar(100) = ISNULL(mon.fn_Setting('display_time_zone'), N'Eastern Standard Time');
+SELECT i.issue_id, i.severity, i.workflow_state, i.category, i.database_name, i.title,
+       CONCAT(N'EXEC OPS.mon.usp_Diagnose @IssueKey = N', NCHAR(39), REPLACE(i.issue_key, NCHAR(39), NCHAR(39) + NCHAR(39)),
+              NCHAR(39), N';') AS diagnose_command,
+       i.detail, i.issue_key, k.check_code,
+       i.open_minutes, CONVERT(varchar(16), mon.fn_UtcToLocal(i.first_seen_utc, @tz), 120) AS first_seen,
+       CONVERT(varchar(16), mon.fn_UtcToLocal(i.last_seen_utc, @tz), 120) AS last_seen,
+       i.ack_by, i.ack_note, i.is_event
+FROM mon.vw_ActiveIssues AS i
+OUTER APPLY (SELECT TOP (1) c.check_code FROM mon.CheckCatalog AS c
+             WHERE c.key_pattern IS NOT NULL AND i.issue_key LIKE c.key_pattern
+             ORDER BY LEN(REPLACE(c.key_pattern, N'%', N'')) DESC) AS k
+ORDER BY CASE i.severity WHEN 'CRITICAL' THEN 0 WHEN 'WARNING' THEN 1 ELSE 2 END,
+         CASE i.workflow_state WHEN 'NEW' THEN 0 ELSE 1 END, i.first_seen_utc;
+"""
+
+
+def diagnose_command(issue_key) -> str:
+    """[2.6] The SSMS command for one issue (quotes doubled)."""
+    return "EXEC OPS.mon.usp_Diagnose @IssueKey = N'" + str(issue_key or "").replace("'", "''") + "';"
+
+
 SQL_RECENT = r"""
 SET NOCOUNT ON;
 DECLARE @tz nvarchar(100) = ISNULL(mon.fn_Setting('display_time_zone'), N'Eastern Standard Time');
@@ -462,7 +487,14 @@ class MonRepository:
         return self.one(SQL_SETTINGS)
 
     def issues(self) -> ResultSet:
-        return self.one(SQL_ISSUES)
+        try:
+            return self.one(SQL_ISSUES_RB)
+        except Exception:                                  # older OPS.mon without mon.CheckCatalog
+            rs = self.one(SQL_ISSUES)
+            i = rs.columns.index("title") + 1
+            k = rs.columns.index("issue_key")
+            return ResultSet(rs.columns[:i] + ["diagnose_command"] + rs.columns[i:],
+                             [list(r[:i]) + [diagnose_command(r[k])] + list(r[i:]) for r in rs.rows])
 
     def recent_changes(self) -> ResultSet:
         return self.one(SQL_RECENT)
@@ -648,7 +680,12 @@ class MonRepository:
 
     # -- [2.4] runbooks / diagnose ------------------------------------------------------------------
     def runbooks(self) -> ResultSet:
-        return self.one("SET NOCOUNT ON; SELECT check_code, title, first_step, steps, fix_sql FROM mon.Runbook ORDER BY check_code;")
+        try:
+            return self.one("SET NOCOUNT ON; SELECT check_code, title, first_step, steps, fix_sql, guide FROM mon.Runbook "
+                            "ORDER BY check_code;")
+        except Exception:                                  # OPS.mon 5.13.0 / 5.13.1: no guide column yet
+            return self.one("SET NOCOUNT ON; SELECT check_code, title, first_step, steps, fix_sql FROM mon.Runbook "
+                            "ORDER BY check_code;")
 
     def diagnose(self, issue_key: str = "", check: str = "", database: str = "") -> list[ResultSet]:
         return self.run("SET NOCOUNT ON; EXEC mon.usp_Diagnose @IssueKey = ?, @Check = ?, @Database = ?;",
