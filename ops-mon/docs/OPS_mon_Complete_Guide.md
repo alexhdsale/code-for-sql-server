@@ -126,7 +126,7 @@ Database checks can be switched per database (Databases tab, `mon.DatabaseCheck`
 | Database state | server | not ONLINE, SINGLE_USER, dropped | – |
 | Agent job failures | server | any job failed / cancelled (re-mailed daily until fixed or acknowledged) | `jobfail_reminder_minutes` |
 | Maintenance job SLA | server | Ola / RDS backup jobs late, disabled, missing | – |
-| Job duration anomaly | server | running job ≫ 30-day median | `job_duration_factor` |
+| Job duration anomaly / job blocked | server | running job ≫ 30-day median, or its session blocked ≥ 5 min; the issue names the wait, the head blocker and both statements | `job_duration_factor`, `job_blocked_minutes` |
 | RDS native tasks | server | backup / restore task failed or stuck | `rds_task_stuck_hours` |
 | SQL error log | server | 823/824/825, 9002, 17883, severity ≥ 20 … | – |
 | Failed logins | server | burst per hour | `failed_login_warn_per_hour` |
