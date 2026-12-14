@@ -134,6 +134,9 @@ Database checks can be switched per database (Databases tab, `mon.DatabaseCheck`
 | CPU | server | 15-min average SQL CPU | `cpu_warn_pct`, `cpu_crit_pct` |
 | Memory grants | server | grants pending in consecutive samples | – |
 | tempdb | server | used % of allocated | `tempdb_used_warn_pct` |
+
+> **Cost of the tempdb collector (5.13.2):** objects producing row versions are ranked with `sys.dm_tran_top_version_generators`, which reads every row version. It runs only when the version store is ≤ `tempdb_generators_max_vs_mb` (1024), at most every `tempdb_generators_every_minutes` (60), and pauses itself for 24 h when slower than `tempdb_generators_max_seconds` (30). Above the limit the per-database version store size is stored instead.
+
 | Storage | server | volume free % | `storage_free_warn_pct`, `storage_free_crit_pct` |
 | Restart / failover | server | SQL Server restarted | – |
 | Database Mail | server | items failed / stuck | – |
@@ -174,6 +177,7 @@ MON Editor **Emails tab**: test button for every mail and sample alerts (sent wi
 
 * **`EXEC OPS.mon.usp_Diagnose @IssueKey = N'<key>';`** — read-only, safe on production. Returns (1) the issue and its runbook (first step, steps, fix template with the database filled in) and (2…n) live data for that check: e.g. blocking chain + open transactions + recent episodes; log space + VLFs + oldest transaction; backup history + RDS task status; top CPU / I/O statements; tempdb consumers; failed job steps with messages; Database Mail event log.
 * Without an issue: `EXEC OPS.mon.usp_Diagnose @Check = 'LOGUSED', @Database = N'PSA';`
+* **MON Editor Issues tab** (2.6): column *Diagnose (SSMS)* has the ready command for every issue; double-click a row = its runbook (causes, best fix, prevention) + live diagnosis in the Runbooks tab.
 * **Every issue in every mail (alert, digest, summary) carries a `▶ Diagnose + runbook` link** (5.13.1) and the SSMS command next to it. The link (`monedit://diagnose?server=…&key=…&db=…`) opens MON Editor, connects to that server (matched by server label / saved name) and runs the diagnosis in the Runbooks tab. MON Editor registers the link for the current Windows user on every start (no admin rights). Outlook may ask once to allow the link; web mail that strips custom links still shows the SSMS command. In MON Editor: double-click an issue = diagnose; *Copy diagnose command* puts the `EXEC` on the clipboard.
 * **`SELECT * FROM OPS.mon.Runbook;`** — one runbook per check. Fix templates are never executed automatically.
 * **MON Editor**: Issues tab → **Diagnose / runbook**, or the **Runbooks** tab (pick a check, Run diagnosis, results per result set, **Open fix in Deploy SQL**, Save / email the result).
