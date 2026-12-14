@@ -2,6 +2,13 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## OPS.mon 5.13.3 + MON Editor 2.6.1 — 2026-12-14
+- **Blocked Agent jobs are named with their blocker.** New `mon.vw_AgentJobSessions`: every running T-SQL job step with its wait type, wait time, wait_resource, direct blocker, head of the blocking chain (login, host, program, status, open transactions) and both statements - read-only DMVs, no locks.
+- `JOB_LONG` uses it: the issue becomes **"Job blocked: <job> (9m) - waits 9m on LCK_M_S, blocked by session 63"** with the head blocker's SQL and the job's SQL in the detail. It fires after `job_blocked_minutes` (default 5) of blocking even without a duration baseline; blocked ≥ `blocking_alert_minutes` = CRITICAL.
+- `usp_Diagnose` for job issues returns the live job sessions and the job's step commands.
+- Runbook JOB_LONG: how to make a statistics / monitoring job non-blocking (lock timeout per database, IDs first and names later, one database at a time, deltas).
+- `usp_CollectDdlEvents` and `usp_SnapshotTempdbDaily` now also run with a lock timeout and low deadlock priority (every OPS.mon collector does).
+
 ## OPS.mon 5.13.2 + MON Editor 2.6.0 — 2026-12-14
 - **Fix: the tempdb collector could run for 17+ minutes.** `sys.dm_tran_top_version_generators` reads and aggregates every row version in tempdb; on a busy RCSI server with a multi-GB version store one call took ~120 M reads, ~95 s CPU and ~2 GB of tempdb (sort spill) and held the engine cycle. Objects are now ranked only when the whole version store is ≤ `tempdb_generators_max_vs_mb` (default 1024), at most every `tempdb_generators_every_minutes` (60), and a ranking slower than `tempdb_generators_max_seconds` (30) pauses it for 24 h (`tempdb_generators_paused_until`). Otherwise only the cheap per-database size is stored.
 - **Runbooks: "How to resolve it well"** per check (usual causes, best fix, prevention, what not to do) - new column `mon.Runbook.guide`, returned by `usp_Diagnose` as `how_to_resolve`, in [docs/OPS_mon_Runbooks.md](docs/OPS_mon_Runbooks.md). Source: `build/runbook_guides.py`.
