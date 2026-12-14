@@ -7,7 +7,7 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtWidgets import QApplication
 
 from mon_editor.config import AppConfig, ServerProfile
@@ -332,14 +332,21 @@ def test_diagnose_from_issues_and_fleet(qapp, monkeypatch):
     goto(w, qapp, "Issues")
     w.t_issues.selectRow(0)
     pump(qapp)
+    assert "SSMS:  EXEC OPS.mon.usp_Diagnose @IssueKey = N'BLOCKING:FrontOffice:254';" in w.issue_detail.toPlainText()
+    cols = [w.m_issues.headerData(i, Qt.Horizontal) for i in range(w.m_issues.columnCount())]
+    assert any(str(c).startswith("Diagnose (SSMS)") for c in cols)
     w._diagnose()
     pump(qapp, 0.8)
     assert appmod.TABS[w.tabs.currentIndex()] == "Runbooks"
     assert w.repo.diagnosed[0] == "BLOCKING:FrontOffice:254"
     assert w.p_runbooks.results.count() == 2 and w.p_runbooks.fix.toPlainText() == "KILL 254;"
+    html = w.p_runbooks.book.toPlainText()
+    assert "EXEC OPS.mon.usp_Diagnose @IssueKey = N'BLOCKING:FrontOffice:254';" in html
+    assert "How to resolve it well" in html and "sp_getapplock" in html
+    assert w.p_runbooks.list.currentItem().data(Qt.UserRole) == "BLOCKING"
+    shot(w, qapp, "editor_runbooks.png")
     w.p_runbooks.to_deploy()
     assert w.p_deploy.editor.toPlainText() == "KILL 254;"
-    shot(w, qapp, "editor_runbooks.png")
     # fleet: every saved server, one fails to connect
     w.cfg.profiles.append(ServerProfile(name="AB-PROD", host="ab", secret_id="/prod/ab"))
 

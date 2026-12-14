@@ -118,6 +118,10 @@ class FakeRepo:
             [4150, "WARNING", "ACKNOWLEDGED", "CAPACITY", "PSA", "Transaction log 84% used (LOG_BACKUP)", "log_reuse_wait = LOG_BACKUP",
              "LOGUSED:PSA", 1300, "2026-11-29 12:40", "2026-11-30 10:16", "alexey", "storage request INC-2211", False],
         ]
+        from mon_editor.db import diagnose_command      # [2.6] like SQL_ISSUES_RB: command after title, check_code after key
+        cols = cols[:6] + ["diagnose_command"] + cols[6:8] + ["check_code"] + cols[8:]
+        rows = [r[:6] + [diagnose_command(r[7])] + r[6:8] + [str(r[7]).split(":")[0].replace("JOBFAIL", "AGENT_FAIL")] + r[8:]
+                for r in rows]
         return ResultSet(cols, rows)
 
     def change_log(self):

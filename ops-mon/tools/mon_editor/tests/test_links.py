@@ -52,3 +52,19 @@ def test_fleet_aws_rows():
     assert st["NO SECRET"][0] == "app-stg" and st["NO SECRET"][1] == "Stage"
     assert "AccessDenied" in st["AWS ERROR"][9]
     assert "Admin-3" in st["NO SQL SERVERS"][9]
+
+
+def test_guides_in_sync_and_complete():
+    import pathlib
+    here = pathlib.Path(__file__).resolve().parents[1]
+    a = (here / "mon_editor" / "runbook_guides.py").read_text(encoding="utf-8")
+    b = (here.parents[1] / "build" / "runbook_guides.py").read_text(encoding="utf-8")
+    assert a == b, "copy build/runbook_guides.py to mon_editor/runbook_guides.py"
+    from mon_editor.runbook_guides import GUIDES
+    for code in ("BLOCKING", "RDS_TASKS", "ERRORLOG", "JOB_LONG", "LOG", "AGENT_FAIL", "TEMPDB"):
+        assert "BEST FIX" in GUIDES[code]
+
+
+def test_diagnose_command_quotes():
+    from mon_editor.db import diagnose_command
+    assert diagnose_command("ERRLOG:it's") == "EXEC OPS.mon.usp_Diagnose @IssueKey = N'ERRLOG:it''s';"
