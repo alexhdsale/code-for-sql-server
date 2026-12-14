@@ -2,6 +2,11 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## OPS.mon 5.13.2 + MON Editor 2.6.0 — 2026-12-14
+- **Fix: the tempdb collector could run for 17+ minutes.** `sys.dm_tran_top_version_generators` reads and aggregates every row version in tempdb; on a busy RCSI server with a multi-GB version store one call took ~120 M reads, ~95 s CPU and ~2 GB of tempdb (sort spill) and held the engine cycle. Objects are now ranked only when the whole version store is ≤ `tempdb_generators_max_vs_mb` (default 1024), at most every `tempdb_generators_every_minutes` (60), and a ranking slower than `tempdb_generators_max_seconds` (30) pauses it for 24 h (`tempdb_generators_paused_until`). Otherwise only the cheap per-database size is stored.
+- **Runbooks: "How to resolve it well"** per check (usual causes, best fix, prevention, what not to do) - new column `mon.Runbook.guide`, returned by `usp_Diagnose` as `how_to_resolve`, in [docs/OPS_mon_Runbooks.md](docs/OPS_mon_Runbooks.md). Source: `build/runbook_guides.py`.
+- MON Editor 2.6: Issues tab shows **Diagnose (SSMS)** (the ready `EXEC OPS.mon.usp_Diagnose @IssueKey = N'…';`) and **Runbook** columns; the detail pane starts with the command and the runbook's first step. **Double-click** an issue opens its runbook at once (issue, command, steps, how to resolve it well, fix template) and runs the live diagnosis. Guides are built into the exe, so they show even before a server is upgraded.
+
 ## OPS.mon 5.13.1 + MON Editor 2.5.0 — 2026-12-10
 - **Clickable diagnosis in every mail:** each issue in alert, digest (what changed + active issues) and summary mails has a **▶ Diagnose + runbook** link and the SSMS command `EXEC OPS.mon.usp_Diagnose @IssueKey = N'…';` next to it (`mon.fn_DiagnoseHtml`, `mon.fn_UrlEncode`).
 - MON Editor 2.5: registers `monedit://` for the current Windows user; a link opens the editor, connects to that server (by server label) and runs the diagnosis in the Runbooks tab. Issues tab: double-click = diagnose, **Copy diagnose command**.
