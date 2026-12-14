@@ -37,7 +37,7 @@ GO
     Target : MS-APP-STG  (Amazon RDS for SQL Server, 2016 SP2 or later)
     Home   : [OPS] database, schema [mon]  (nothing is created in any other schema)
     Author : DBA team / generated with Claude
-    Rev    : 5.13.2 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
+    Rev    : 5.13.3 (successor of OPS.monitor Rev 4 - runs side-by-side with it)
              5.1 adds: check matrix with checkboxes (mon.DatabaseCheck / mon.ServerCheck),
                        audit of every change (mon.CheckChangeLog), backup retention &
                        inventory grid (mon.vw_BackupRetention, daily mon.BackupInventoryDaily),
@@ -101,6 +101,9 @@ GO
                     rebuild (the engine does them in its next cycles), each install step prints its duration.
              5.11.1: fix Msg 102 in the initial-collection batch (EXEC parameter = expression); the release gate fails
                     when that batch did not run.
+             5.13.3: JOB_LONG shows the live state of the job session (wait, wait_resource, direct blocker, head of the
+                     chain, both statements; mon.vw_AgentJobSessions) and fires after job_blocked_minutes (5) of blocking
+                     without a duration baseline ("Job blocked: ..."); usp_Diagnose adds the job's step commands.
              5.13.2: the tempdb collector no longer runs sys.dm_tran_top_version_generators on a big version store
                      (it reads every row version: 17+ min, ~120 M reads, ~2 GB tempdb on a busy RCSI server); ranked only
                      when the store is <= tempdb_generators_max_vs_mb, at most every tempdb_generators_every_minutes, and
@@ -266,7 +269,7 @@ BEGIN
 END;
 GO
 
-DECLARE @version varchar(20) = '5.13.2';
+DECLARE @version varchar(20) = '5.13.3';
 DECLARE @prev varchar(20) = (SELECT TOP (1) version FROM mon.ReleaseHistory WHERE status = 'COMPLETED' ORDER BY release_id DESC);
 /* an earlier install whose gate could not find its row (fixed in 5.6.3) is still the version that runs */
 IF @prev IS NULL
@@ -399,6 +402,7 @@ GO
     ,('open_tran_crit_minutes',        N'60',                             'int',    'workload',   0, N'Open transaction age -> CRITICAL.')
     ,('job_duration_factor',           N'2.0',                            'decimal','jobs',       0, N'Running job elapsed > factor x 30-day median -> WARNING (2 x factor -> CRITICAL).')
     ,('job_duration_min_minutes',      N'15',                             'int',    'jobs',       0, N'Ignore job duration anomalies below this elapsed time.')
+    ,('job_blocked_minutes',           N'5',                              'int',    'jobs',       0, N'[5.13.3] A running Agent job whose session is BLOCKED this long raises the JOB_LONG issue at once (no baseline needed) and names the head blocker.')
     ,('job_duration_baseline_days',    N'30',                             'int',    'jobs',       0, N'Window for the job duration median.')
     ,('log_used_warn_pct',             N'80',                             'int',    'capacity',   0, N'Transaction log used % -> WARNING.')
     ,('log_used_crit_pct',             N'90',                             'int',    'capacity',   0, N'Transaction log used % -> CRITICAL.')

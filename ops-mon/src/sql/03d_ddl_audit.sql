@@ -307,6 +307,7 @@ BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT OFF;
     SET DEADLOCK_PRIORITY LOW;
+    SET LOCK_TIMEOUT 5000;          /* [5.13.3] never wait behind application locks */
     DECLARE @started datetime2(3) = SYSUTCDATETIME(), @src varchar(10), @note nvarchar(400), @err nvarchar(2000) = NULL,
             @skip_ix bit = ISNULL(mon.fn_SettingInt('ddl_ignore_index_maintenance'), 1),
             @sources nvarchar(200) = UPPER(REPLACE(ISNULL(NULLIF(LTRIM(RTRIM(mon.fn_Setting('ddl_sources'))), N''), N'AUTO'), N' ', N'')),

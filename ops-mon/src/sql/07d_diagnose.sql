@@ -181,6 +181,17 @@ BEGIN
         END
         ELSE IF @Check IN ('AGENT_FAIL', 'JOB_SLA', 'JOB_LONG')
         BEGIN
+            /* [5.13.3] running jobs right now: wait, blocker, head blocker, both statements */
+            DECLARE @job uniqueidentifier = TRY_CONVERT(uniqueidentifier, SUBSTRING(@IssueKey, CHARINDEX(N':', @IssueKey + N':') + 1, 36));
+            SELECT a.job_name, a.session_id, a.step_id, a.status, a.wait_type, a.wait_ms / 1000 AS wait_s, a.wait_resource,
+                   a.blocking_session_id, a.head_blocker_session_id, a.head_login, a.head_host, a.head_program, a.head_status,
+                   a.head_open_tran, a.head_sql, a.job_sql, a.start_time
+            FROM mon.vw_AgentJobSessions AS a
+            WHERE @job IS NULL OR a.job_id = @job
+            ORDER BY CASE WHEN a.blocking_session_id IS NOT NULL THEN 0 ELSE 1 END, a.wait_ms DESC;
+            IF @job IS NOT NULL
+                SELECT s.step_id, s.step_name, s.subsystem, s.database_name, LEFT(s.command, 4000) AS command
+                FROM msdb.dbo.sysjobsteps AS s WHERE s.job_id = @job ORDER BY s.step_id;
             SELECT TOP (30) j.name AS job_name, h.step_id, h.step_name, msdb.dbo.agent_datetime(h.run_date, h.run_time) AS run_at,
                    h.run_duration, CASE h.run_status WHEN 0 THEN 'FAILED' WHEN 1 THEN 'OK' WHEN 3 THEN 'CANCELLED' ELSE 'OTHER' END AS outcome,
                    LEFT(h.message, 2000) AS message

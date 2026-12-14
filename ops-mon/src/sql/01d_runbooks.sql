@@ -234,12 +234,27 @@ BEST FIX
 2. Blocked? see BLOCKING. Plan change? Query Store.', N'', N'USUAL CAUSES
 - The job waits on blocking, does much more work than usual (data volume, a missed run before), or got a worse plan.
 - Jobs whose median is ~0-1 s (data collection / logging jobs such as sp_WhoIsActive to a table, IndexOperationalStats) run long when the server is busy or the target table is large and unindexed.
+- Statistics / monitoring jobs that read metadata (OBJECT_NAME(), sys.objects, sys.indexes, sys.partitions) in a database
+  wait behind DDL or schema locks taken by application code (CREATE INDEX / TRUNCATE / ALTER / SELECT INTO inside a long
+  transaction). Since 5.13.3 the issue says "Job blocked: ..." and names the head blocker and both statements.
 BEST FIX
-1. Diagnose shows what the job''s session is doing now: its wait, blocking, and SQL.
-2. Blocked: see BLOCKING. Busy on a big table: add an index / purge the history table it writes to.
-3. Collection jobs that overlap with themselves: make the schedule less frequent or add a "skip if already running" check.
+1. Diagnose shows the job''s session now (wait type, wait_resource, direct blocker, head of the chain, both statements) and
+   the job''s step commands.
+2. Blocked by an application transaction: see BLOCKING - the job is the victim, the head blocker is the problem.
+3. Busy on a big table: add an index / purge the history table it writes to.
+4. Collection jobs that overlap with themselves: make the schedule less frequent or add a "skip if already running" check.
+MAKE A COLLECTION JOB NON-BLOCKING (pattern used by OPS.mon)
+- SET LOCK_TIMEOUT 3000 and SET DEADLOCK_PRIORITY LOW at the top; wrap each database in TRY / CATCH and on error 1222
+  skip that database for this run (log it) instead of waiting.
+- Collect IDs only from the DMV (database_id, object_id, index_id + counters) - no OBJECT_NAME() / sys.objects joins in the
+  big query. Resolve names afterwards in a separate, short step per database (with the lock timeout), or from a name cache
+  table refreshed when it can get the locks; unresolved rows keep the IDs and are filled in on the next run.
+- Query one database at a time (sys.dm_db_index_operational_stats(DB_ID(N''db''), NULL, NULL, NULL)), not all at once,
+  and store deltas between runs instead of the cumulative counters.
+- READ UNCOMMITTED / NOLOCK does not help here: metadata functions and catalog views still take schema-stability locks.
 PREVENT IT
-- Purge history tables of logging jobs; keep monitoring collectors light (OPS.mon pauses its own expensive collectors automatically).'),
+- Purge history tables of logging jobs; keep monitoring collectors light (OPS.mon pauses its own expensive collectors automatically).
+- job_blocked_minutes (default 5) raises the issue as soon as a job is blocked, without waiting for the duration baseline.'),
     (N'RDS_TASKS', N'RDS native backup / restore task failed', N'Read the task_info of rds_task_status.', N'1. EXEC msdb.dbo.rds_task_status; (or usp_Diagnose) - task_info has the error.
 2. Usual causes: S3 bucket policy, IAM role of the option group, KMS key, file already exists.', N'', N'USUAL CAUSES
 - Error text in rds_task_status: S3 access denied (IAM role, bucket policy, KMS key), wrong ARN, the database is in use (restore), or a write failure to S3 (error 18210 / 3041 "BackupVirtualDeviceFile ... Flush failure") - a network / S3 throttling problem or a backup larger than the configured file count can handle.

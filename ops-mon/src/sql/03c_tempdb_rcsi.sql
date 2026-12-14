@@ -651,6 +651,8 @@ CREATE OR ALTER PROCEDURE mon.usp_SnapshotTempdbDaily
 AS
 BEGIN
     SET NOCOUNT ON;
+    SET LOCK_TIMEOUT 10000;         /* [5.13.3] */
+    SET DEADLOCK_PRIORITY LOW;
     DECLARE @tz nvarchar(100) = ISNULL(mon.fn_Setting('display_time_zone'), N'Eastern Standard Time');
     DECLARE @today date = CONVERT(date, mon.fn_UtcToLocal(SYSUTCDATETIME(), @tz));
 
