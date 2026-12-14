@@ -32,7 +32,7 @@ BEGIN
     /* 1. issue + runbook */
     SELECT ISNULL(@Check, '') AS check_code, @Database AS database_name, i.severity, i.workflow_state, i.title, i.detail,
            CONVERT(varchar(16), mon.fn_UtcToLocal(i.first_seen_utc, @tz), 120) AS first_seen,
-           r.title AS runbook, r.first_step, r.steps,
+           r.title AS runbook, r.first_step, r.steps, r.guide AS how_to_resolve,
            REPLACE(REPLACE(ISNULL(r.fix_sql, N''), N'<db>', ISNULL(@Database, N'<db>')), N'<key>', ISNULL(@IssueKey, N'<key>')) AS fix_template
     FROM (SELECT 1 AS x) AS one
     LEFT JOIN mon.vw_ActiveIssues AS i ON i.issue_key = @IssueKey

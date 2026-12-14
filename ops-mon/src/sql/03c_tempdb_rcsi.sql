@@ -45,6 +45,10 @@ FROM (VALUES
     ('tempdb_top_consumers',         N'10',   'int',  'tempdb', N'Sessions stored per sample, by tempdb allocation (user + internal objects, session + running tasks).'),
     ('tempdb_top_min_mb',            N'50',   'int',  'tempdb', N'A session is stored as a top consumer only when it holds at least this many MB of tempdb.'),
     ('tempdb_top_generators',        N'10',   'int',  'tempdb', N'Objects stored per sample from sys.dm_tran_top_version_generators (row-version producers).'),
+    ('tempdb_generators_max_vs_mb',  N'1024', 'int',  'tempdb', N'[5.13.2] Rank objects with sys.dm_tran_top_version_generators only while the whole version store is at most this many MB. The DMV reads and sorts EVERY row version (a 20 GB version store = minutes of CPU, millions of reads and a big sort in tempdb); above the limit only the cheap per-database size is stored. 0 = never rank objects.'),
+    ('tempdb_generators_every_minutes', N'60', 'int', 'tempdb', N'[5.13.2] Rank version generators at most this often (the per-database version store size is still collected every cycle).'),
+    ('tempdb_generators_max_seconds', N'30',  'int',  'tempdb', N'[5.13.2] If ranking took longer than this, it is paused for 24 hours automatically (tempdb_generators_paused_until).'),
+    ('tempdb_generators_paused_until', N'',   'text', 'tempdb', N'[5.13.2] Set automatically (UTC) after a slow ranking; empty = not paused. Clear it to rank again now.'),
     ('tempdb_capture_sql',           N'1',    'bit',  'tempdb', N'1 = store the running statement (max 2000 chars) of every top consumer; 0 = login / host / program / database only.'),
     ('tempdb_growth_scan_minutes',   N'15',   'int',  'tempdb', N'How often the default trace is scanned for tempdb autogrowth events.'),
     ('tempdb_vs_warn_pct',           N'50',   'int',  'tempdb', N'Version store >= this % of tempdb allocated size -> WARNING (check TEMPDB_VS).'),
@@ -412,28 +416,61 @@ BEGIN
         SET @errors = CONCAT(@errors, N' Version store: ', ERROR_MESSAGE());
     END CATCH;
 
-    /* ---- 3. top version generators (objects producing row versions) ---- */
+    /* ---- 3. top version generators (objects producing row versions) ----
+       [5.13.2] sys.dm_tran_top_version_generators is NOT a cheap DMV: it reads every row version in tempdb and
+       aggregates them (sort / hash spilling into tempdb itself). On a busy RCSI server with a multi-GB version store
+       one call ran 17+ minutes with ~120 M reads and ~2 GB of tempdb. So the ranking runs only when
+         - the whole version store is <= tempdb_generators_max_vs_mb (default 1 GB),
+         - the last ranking is older than tempdb_generators_every_minutes (default 60), and
+         - it is not paused (a ranking slower than tempdb_generators_max_seconds pauses it for 24 h).
+       Otherwise the cheap per-database size (sys.dm_tran_version_store_space_usage) is stored as rowset 0. */
     BEGIN TRY
         CREATE TABLE #G (database_id int, rowset_id bigint, version_mb decimal(19,2), object_name nvarchar(300) NULL, index_name sysname NULL);
+        DECLARE @gen_max_mb int = ISNULL(mon.fn_SettingInt('tempdb_generators_max_vs_mb'), 1024),
+                @gen_every int = ISNULL(mon.fn_SettingInt('tempdb_generators_every_minutes'), 60),
+                @gen_max_s int = ISNULL(mon.fn_SettingInt('tempdb_generators_max_seconds'), 30),
+                @gen_paused datetime2(0) = TRY_CONVERT(datetime2(0), mon.fn_Setting('tempdb_generators_paused_until')),
+                @gen_last datetime2(0), @gen_t0 datetime2(3), @gen_why nvarchar(200) = NULL;
+        SELECT @gen_last = MAX(sample_utc) FROM mon.TempdbVersionGenerator WHERE rowset_id <> 0;
+        IF @topgen <= 0 OR @gen_max_mb <= 0
+            SET @gen_why = N'ranking off';
+        ELSE IF ISNULL(@vs, @gen_max_mb + 1) > @gen_max_mb      /* size unknown = do not rank */
+            SET @gen_why = N'version store above tempdb_generators_max_vs_mb, objects not ranked';
+        ELSE IF @gen_paused > @now
+            SET @gen_why = N'ranking paused after a slow run, see tempdb_generators_paused_until';
+        ELSE IF @gen_last > DATEADD(MINUTE, -@gen_every, @now)
+            SET @gen_why = N'';                      /* ranked recently: store the per-database size only */
+
+        IF @gen_why IS NULL
         BEGIN TRY
+            SET @gen_t0 = SYSUTCDATETIME();
             INSERT #G(database_id, rowset_id, version_mb)
             SELECT TOP (@topgen) g.database_id, g.rowset_id, g.aggregated_record_length_in_bytes / 1048576.0
             FROM sys.dm_tran_top_version_generators AS g
             ORDER BY g.aggregated_record_length_in_bytes DESC;
+            IF DATEDIFF(SECOND, @gen_t0, SYSUTCDATETIME()) > @gen_max_s
+                UPDATE mon.Setting SET setting_value = CONVERT(nvarchar(30), DATEADD(HOUR, 24, @now), 120)
+                WHERE setting_name = 'tempdb_generators_paused_until';
         END TRY
         BEGIN CATCH
             /* [5.10] The DMV sums record lengths as int: with more than 2 GB of row versions for one object it raises
                8115 "Arithmetic overflow ... int". That is a big version store, not a broken collector: fall back to
                the per-database size (rowset 0 = whole database) and do not flag the TEMPDB collector as failing. */
+            IF DATEDIFF(SECOND, @gen_t0, SYSUTCDATETIME()) > @gen_max_s
+                UPDATE mon.Setting SET setting_value = CONVERT(nvarchar(30), DATEADD(HOUR, 24, @now), 120)
+                WHERE setting_name = 'tempdb_generators_paused_until';
             IF ERROR_NUMBER() <> 8115 THROW;
             DELETE FROM #G;
-            INSERT #G(database_id, rowset_id, version_mb, object_name)
-            SELECT TOP (@topgen) u.database_id, 0, u.reserved_space_kb / 1024.0,
-                   N'(whole database - version store too large to rank objects)'
-            FROM sys.dm_tran_version_store_space_usage AS u
-            WHERE u.reserved_space_kb > 0
-            ORDER BY u.reserved_space_kb DESC;
+            SET @gen_why = N'version store too large to rank objects';
         END CATCH;
+
+        IF @gen_why IS NOT NULL                     /* cheap: per-database size only (rowset 0 = whole database) */
+            INSERT #G(database_id, rowset_id, version_mb, object_name)
+            SELECT TOP (CASE WHEN @topgen > 0 THEN @topgen ELSE 10 END) v.database_id, 0, v.reserved_mb,
+                   CONCAT(N'(whole database', CASE WHEN @gen_why <> N'' THEN N' - ' + @gen_why END, N')')
+            FROM #VS AS v
+            WHERE v.reserved_mb > 0
+            ORDER BY v.reserved_mb DESC;
 
         DECLARE @gdb int, @gname sysname;
         DECLARE gen CURSOR LOCAL FAST_FORWARD FOR
