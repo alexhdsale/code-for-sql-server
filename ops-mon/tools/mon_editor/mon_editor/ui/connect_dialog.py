@@ -64,6 +64,16 @@ class ConnectDialog(QDialog):
         b_find.setToolTip("Adds every SQL Server (RDS) of your AWS accounts with its login secret - no passwords.")
         b_find.clicked.connect(self._find_servers)
         lv.addWidget(b_find)
+        team = QHBoxLayout()                       # [2.7] share the server list with the team
+        b_exp = QPushButton("Share with team ...")
+        b_exp.setToolTip("Save mon_team.json: every server here + the AWS sign-in settings (no passwords). Put it next to "
+                         "MON-Editor.exe on a shared folder - team members get all servers at start.")
+        b_exp.clicked.connect(self._export_team)
+        b_imp = QPushButton("Import team file ...")
+        b_imp.clicked.connect(self._import_team)
+        team.addWidget(b_exp)
+        team.addWidget(b_imp)
+        lv.addLayout(team)
         root.addWidget(left)
 
         # ---- right: form ----
@@ -285,6 +295,45 @@ class ConnectDialog(QDialog):
         cb = getattr(self.parent(), "save_config", None)
         if callable(cb):
             cb()
+
+    def _export_team(self) -> None:
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from ..team import TEAM_FILE, export_team
+        path, _ = QFileDialog.getSaveFileName(self, "Share with team", TEAM_FILE, "MON team file (*.json)")
+        if not path:
+            return
+        try:
+            d = export_team(self.cfg, path)
+        except Exception as exc:
+            QMessageBox.warning(self, "MON - team file", str(exc))
+            return
+        QMessageBox.information(self, "MON - team file", (
+            f"Saved {len(d['servers'])} server(s)" + (", AWS sign-in settings" if d.get("aws_sso") else "")
+            + f" to\n{path}\n\nNo passwords or tokens are in it. Put it next to MON-Editor.exe on a shared folder "
+              "(or send it; team members use Import team file once). Keep it inside the company."))
+
+    def _import_team(self) -> None:
+        import json
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from ..team import apply_team, file_hash
+        from pathlib import Path
+        path, _ = QFileDialog.getOpenFileName(self, "Import team file", "", "MON team file (*.json)")
+        if not path:
+            return
+        try:
+            res = apply_team(self.cfg, json.loads(Path(path).read_text(encoding="utf-8")))
+            self.cfg.team_hash, self.cfg.team_file = file_hash(Path(path)), path
+        except Exception as exc:
+            QMessageBox.warning(self, "MON - team file", str(exc))
+            return
+        cb = getattr(self.parent(), "save_config", None)
+        if callable(cb):
+            cb()
+        self._reload_list(self.e_name.text().strip())
+        QMessageBox.information(self, "MON - team file",
+                                f"{len(res['added'])} server(s) added, {len(res['updated'])} updated, "
+                                f"{res['aws_profiles']} AWS profile(s) created.\n\nPick a server and Connect - the first time a "
+                                "browser page asks you to allow the AWS sign-in.")
 
     def _find_servers(self) -> None:
         win = self.parent()

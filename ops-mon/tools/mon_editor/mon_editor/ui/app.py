@@ -232,6 +232,13 @@ class MainWindow(QMainWindow):
         b_prof.setToolTip("Edit saved servers: endpoint, port, database, AWS profile / region, ODBC driver")
         b_prof.clicked.connect(self.open_profiles)
         t.addWidget(b_prof)
+        self.b_aws = QPushButton("Connect with AWS ...")      # [2.7] sign in -> find -> connect / connection string
+        self.b_aws.setObjectName("Primary")
+        self.b_aws.setToolTip("For everyone on the team: sign in to AWS (browser, no AWS CLI needed), pick a SQL Server of "
+                              "Production / Stage / QA, then Connect or copy its connection string. Logins come from "
+                              "AWS Secrets Manager - nothing to type, nothing saved.")
+        self.b_aws.clicked.connect(self.open_aws_connect)
+        t.addWidget(self.b_aws)
         self.b_find = QPushButton("Find servers")
         self.b_find.setToolTip("Find every SQL Server (RDS) in your AWS accounts and its login secret; adds them to the "
                                "server list. No passwords are asked or saved.")
@@ -341,6 +348,11 @@ class MainWindow(QMainWindow):
         sb.addWidget(self.status_text, 1)
         self.legend = QLabel("")
         sb.addPermanentWidget(self.legend)
+        self.b_version = QPushButton(f"MON Editor {__version__}")     # [2.7] version always visible; click = about / update
+        self.b_version.setObjectName("Flat")
+        self.b_version.setToolTip("Version of this MON Editor and of the OPS.mon installer inside it - click for details")
+        self.b_version.clicked.connect(self.show_about)
+        sb.addPermanentWidget(self.b_version)
 
         for keys, fn in (("F5", lambda: self.refresh(force=True)), ("Ctrl+S", self.apply_changes),
                          ("F9", lambda: self.p_deploy.deploy() if TABS[self.tabs.currentIndex()] == "Deploy SQL" else None),
@@ -598,6 +610,51 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.set_status(f"Could not save settings: {exc}")
 
+    def open_aws_connect(self) -> None:
+        from .aws_connect import AwsConnectDialog
+        AwsConnectDialog(self).exec()
+
+    def show_about(self) -> None:
+        from .. import __version__
+        from ..features import installer_version
+        from ..team import DOWNLOAD_URL, find_team_file
+        try:
+            inst = installer_version()
+        except Exception:
+            inst = "?"
+        mon = str(self.summary.get("mon_version") or "-") if getattr(self, "summary", None) else "-"
+        team = find_team_file()
+        QMessageBox.information(self, f"About {APP_NAME}", (
+            f"<h3>{APP_NAME} {__version__}</h3>"
+            f"<p>OPS.mon installer inside this exe: <b>{inst}</b><br>OPS.mon on the connected server: <b>{mon}</b><br>"
+            f"Team file: {team or '(none)'}</p>"
+            f"<p>Latest version for everyone: <a href='{DOWNLOAD_URL}'>MON-Editor.exe</a></p>"))
+        self.check_update()
+
+    def check_update(self) -> None:
+        """[2.7] Newer MON Editor on GitHub? A button in the status bar downloads it (the running exe is not touched)."""
+        from .. import __version__
+        from ..team import is_newer, latest_release
+
+        def done(rel):
+            if getattr(self, "update_button", None) is not None:
+                return
+            if not rel or not is_newer(rel["version"], __version__) or rel["version"] == self.cfg.skip_update:
+                return
+            b = QPushButton(f"MON Editor {rel['version']} is available - download")
+            b.setObjectName("Primary")
+            b.setToolTip(f"You run {__version__}. Downloads MON-Editor.exe {rel['version']} (build {rel['build']}); close this "
+                         "window and start the new exe. Your servers and settings stay (they are in %APPDATA%\\MON).")
+
+            def go():
+                from PySide6.QtCore import QUrl
+                from PySide6.QtGui import QDesktopServices
+                QDesktopServices.openUrl(QUrl(rel["download"]))
+            b.clicked.connect(go)
+            self.statusBar().addPermanentWidget(b)
+            self.update_button = b
+        self._tasks.append(run_task(latest_release, done, lambda e: None))
+
     def set_status(self, text: str) -> None:
         self.status_text.setText(text)
 
@@ -771,7 +828,7 @@ class MainWindow(QMainWindow):
         if summary.get("not_installed"):
             self.server_chip.setText(f"{profile.name}  ·  {repo.connector.login_name}  ·  OPS.mon not installed")
             self.server_chip.show()
-            self.setWindowTitle(f"{APP_NAME} - {profile.name}")
+            self.setWindowTitle(f"{APP_NAME} {__version__} - {profile.name}")
             self.set_status(f"Connected to {profile.name}: OPS.mon is not installed yet - Doctor > Install / upgrade OPS.mon.")
             self.p_doctor.show_not_installed(summary)
             self.tabs.setCurrentIndex(TABS.index("Doctor"))
@@ -780,7 +837,7 @@ class MainWindow(QMainWindow):
         self._rename_to_label(profile, str(label))
         self.server_chip.setText(f"{label}  ·  {repo.connector.login_name}  ·  mon {summary.get('mon_version') or '?'}")
         self.server_chip.show()
-        self.setWindowTitle(f"{APP_NAME} - {label}")
+        self.setWindowTitle(f"{APP_NAME} {__version__} - {label}")
         ver = str(summary.get("mon_version") or "0")
         src = repo.connector.creds.source if repo.connector.creds else "Windows"
         if _ver_tuple(ver) < _ver_tuple(MIN_MON_VERSION):
@@ -1431,6 +1488,16 @@ def main(argv: list[str] | None = None) -> int:
     app.setStyle("Fusion")
     app.setWindowIcon(app_icon())
     cfg = load_config()
+    team_msg = ""
+    try:                                                  # [2.7] team file next to the exe / %APPDATA%\MON / MON_TEAM_CONFIG
+        from ..team import auto_import
+        tpath, tres = auto_import(cfg)
+        if tres is not None:
+            save_config(cfg)
+            team_msg = (f"Team file {tpath.name}: {len(tres['added'])} server(s) added, {len(tres['updated'])} updated, "
+                        f"{tres['aws_profiles']} AWS profile(s) created.")
+    except Exception as exc:                              # a broken team file must never stop the editor
+        team_msg = f"Team file not imported: {exc}"
     from ..links import find_link, match_profile, register_protocol
     register_protocol()                                   # [2.5] monedit:// links in OPS.mon mails
     link = find_link(argv)
@@ -1446,7 +1513,8 @@ def main(argv: list[str] | None = None) -> int:
             QTimer.singleShot(500, lambda: QMessageBox.information(
                 w, APP_NAME, f"Server '{link.server}' is not in your server list yet: press Find servers, then click the "
                              f"link again.\n\nIssue: {link.key}"))
-    QTimer.singleShot(0, lambda: w.set_status("Not connected. Pick a server and press Connect (Find servers adds all of them)."))
+    QTimer.singleShot(0, lambda: w.set_status(team_msg or "Not connected. Pick a server and press Connect (Find servers adds all of them)."))
+    QTimer.singleShot(3000, w.check_update)               # [2.7] tell the team when a newer exe is released
     QTimer.singleShot(1500, w.auto_discover)
     last = cfg.profile(cfg.last_profile) if cfg.last_profile else None
     if last and (last.auth != AUTH_SQL or link):
