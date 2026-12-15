@@ -58,8 +58,13 @@ def sso_login(profile: str, timeout: int = 300, runner=None) -> None:
     run = runner or subprocess.run
     aws = shutil.which("aws") or shutil.which("aws.exe") or shutil.which("aws.cmd")
     if runner is None and not aws:
-        raise SecretError("The AWS CLI (aws) was not found, so MON Editor cannot renew the AWS SSO sign-in. "
-                          "Install AWS CLI v2, or run 'aws sso login' yourself and connect again.")
+        # [2.7] no AWS CLI on this PC (no admin rights to install it): MON Editor signs in by itself -
+        # same browser page, token written to the AWS CLI cache.
+        from .aws_accounts import profile_settings
+        from .sso_device import login as device_login
+        with _SSO_LOCK:
+            device_login(profile_settings(profile), timeout=timeout)
+        return
     cmd = [aws or "aws", "sso", "login"] + (["--profile", profile] if profile else [])
     kwargs = {"capture_output": True, "text": True, "timeout": timeout}
     if os.name == "nt":

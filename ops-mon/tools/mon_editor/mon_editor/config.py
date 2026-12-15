@@ -61,6 +61,9 @@ class AppConfig:
     auto_discover: bool = True          # [1.2] look for new SQL Servers in the known AWS accounts at start-up
     auto_fix: bool = True               # [2.0] Doctor repairs stopped jobs / engine / DDL capture / mail on connect
     aws_accounts: list = field(default_factory=list)   # [2.2] AWS accounts from the SSO sign-in (dicts, see aws_accounts.py)
+    team_hash: str = ""                 # [2.7] team file (mon_team.json) last imported on this PC
+    team_file: str = ""
+    skip_update: str = ""               # [2.7] "don't remind me" for this release version
 
     def aws_sources(self) -> list[tuple[str, str]]:
         """[1.2] Distinct (AWS profile, region) pairs of the Secrets Manager profiles = accounts to search."""
@@ -117,6 +120,9 @@ def load_config(path: Path | None = None) -> AppConfig:
         auto_discover=bool(raw.get("auto_discover", True)),
         auto_fix=bool(raw.get("auto_fix", True)),
         aws_accounts=[a for a in raw.get("aws_accounts", []) if isinstance(a, dict)],
+        team_hash=str(raw.get("team_hash", "")),
+        team_file=str(raw.get("team_file", "")),
+        skip_update=str(raw.get("skip_update", "")),
     )
     return cfg
 
@@ -132,6 +138,9 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> None:
         "auto_discover": cfg.auto_discover,
         "auto_fix": cfg.auto_fix,
         "aws_accounts": cfg.aws_accounts,
+        "team_hash": cfg.team_hash,
+        "team_file": cfg.team_file,
+        "skip_update": cfg.skip_update,
     }
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
