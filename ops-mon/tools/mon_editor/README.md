@@ -9,6 +9,24 @@ Desktop console for OPS.mon 5.9+ (2.0: install, self-fix, test emails, DDL audit
 
 Changes are staged and written only by APPLY: one transaction, optimistic concurrency (a row changed by someone else since it was loaded is not overwritten - nothing is saved), every change audited by the server triggers in `mon.CheckChangeLog`, and switching a check off closes its open issues immediately and silently (`mon.usp_CloseDisabledIssues`). Light theme by default (◐ = dark).
 
+## For the team (2.7) - download, Connect with AWS, done
+
+1. **Download** (always the newest): <https://github.com/alexhdsale/code-for-sql-server/releases/latest/download/MON-Editor.exe>.
+   One file, no install, no admin rights, no Python, no AWS CLI. Needs the Microsoft ODBC Driver 17/18 for SQL Server
+   (SSMS 19+ installs it). SmartScreen on an unsigned exe: *More info → Run anyway*.
+2. **Connect with AWS ...** (top bar):
+   1. *Sign in*: pick your AWS sign-in, or paste the AWS access portal URL (`https://<company>.awsapps.com/start`).
+      A browser page asks you to confirm the code and **Allow** - MON Editor writes the AWS profiles itself.
+   2. *Find SQL Servers* in the ticked accounts (Production / Stage / QA ...): endpoint and Secrets Manager login secret.
+   3. Pick a server: **Connect** (saved in your server list), or copy its **connection string** - ODBC, ADO.NET / SSMS
+      or sqlcmd - with the password hidden, or deliberately *with* it (clipboard cleared after 60 s).
+3. **Team file (optional):** *Profiles... → Share with team ...* writes `mon_team.json` (servers + AWS sign-in settings,
+   no passwords). Put it next to `MON-Editor.exe` in a shared folder, in `%APPDATA%\MON`, or point `MON_TEAM_CONFIG`
+   at it: every start imports it when it changed (adds servers and AWS profiles, never removes or overwrites).
+   Keep it inside the company - not in this public repository.
+4. **Version:** title bar and status bar (bottom right, click = About: editor version, OPS.mon installer inside it,
+   OPS.mon on the server). A newer release shows a *download* button in the status bar.
+
 ## Run
 
 - **Option A – no Python (recommended):** download **MON-Editor.exe** from https://github.com/alexhdsale/code-for-sql-server/releases/latest and run it. GitHub Actions builds it on Windows after every change to `tools/mon_editor` and runs the tests first (`.github/workflows/mon-editor-exe.yml`). The exe is unsigned: if SmartScreen warns, choose *More info → Run anyway*.
