@@ -11,6 +11,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+# [2.7] a newer push cancels the build still running for an older one, so "latest" is always the newest commit
+concurrency:
+  group: mon-editor-exe
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: windows-latest
@@ -55,3 +59,7 @@ jobs:
             Needs Microsoft ODBC Driver 18 (or 17) for SQL Server (SSMS 19+ installs it).
             Download MON-Editor.exe, run it. If SmartScreen warns: More info -> Run anyway (unsigned build).
             Includes the OPS.mon installer (Doctor > Install / upgrade). Built from ${{ github.sha }}; all tests passed on windows-latest.
+            For the team: everyone downloads the same link, https://github.com/alexhdsale/code-for-sql-server/releases/latest/download/MON-Editor.exe
+            (no install, no admin rights, no AWS CLI). Start it, press "Connect with AWS ...", sign in in the browser, pick a server -> Connect.
+            Optional: a mon_team.json next to the exe (Profiles... > Share with team) gives everyone the full server list at start.
+            MON Editor shows its version in the status bar and offers new versions there.
