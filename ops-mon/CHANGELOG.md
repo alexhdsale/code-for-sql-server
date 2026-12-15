@@ -2,6 +2,13 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## MON Editor 2.7.0 — 2026-12-15
+- **Connect with AWS ...** (top bar) for everyone on the team: sign in (existing AWS profile or just the access portal URL) → tick accounts → Find SQL Servers → **Connect**, or copy the **connection string** (ODBC / ADO.NET-SSMS / sqlcmd) with the password hidden, or deliberately with it (clipboard cleared after 60 s).
+- **AWS sign-in without the AWS CLI** (device authorization, same browser page as `aws sso login`; token written to the AWS CLI cache). Team members without admin rights need nothing but the exe.
+- **Team file `mon_team.json`**: *Profiles... → Share with team ...* / *Import team file ...*; auto-imported at start from next to the exe, `%APPDATA%\MON` or `MON_TEAM_CONFIG` when it changed. Servers + AWS sign-in settings, no passwords; creates the AWS profiles on the new PC.
+- **Version visible**: title bar (also when connected) and status bar button (About: editor, bundled OPS.mon installer, server OPS.mon). New release → download button in the status bar.
+- Build: a newer push cancels older running builds, so the *latest* release is always the newest commit. Stable download link: `releases/latest/download/MON-Editor.exe`.
+
 ## OPS.mon 5.13.3 + MON Editor 2.6.1 — 2026-12-14
 - **Blocked Agent jobs are named with their blocker.** New `mon.vw_AgentJobSessions`: every running T-SQL job step with its wait type, wait time, wait_resource, direct blocker, head of the blocking chain (login, host, program, status, open transactions) and both statements - read-only DMVs, no locks.
 - `JOB_LONG` uses it: the issue becomes **"Job blocked: <job> (9m) - waits 9m on LCK_M_S, blocked by session 63"** with the head blocker's SQL and the job's SQL in the detail. It fires after `job_blocked_minutes` (default 5) of blocking even without a duration baseline; blocked ≥ `blocking_alert_minutes` = CRITICAL.
