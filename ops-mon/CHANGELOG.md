@@ -2,6 +2,9 @@
 
 Newest first. The installer `install/MON_Install.sql` is always the latest version; git tags `ops-mon-vX.Y` mark each release.
 
+## MON Editor 2.7.1 — 2026-12-21
+- **First start of a new team member runs by itself:** when there are no saved servers yet but AWS sign-in settings exist (team file or an AWS setup script), MON Editor opens *Connect with AWS*, signs in (browser: Allow), lists the accounts and searches them for SQL Servers - the person only picks a server and presses Connect.
+
 ## MON Editor 2.7.0 — 2026-12-15
 - **Connect with AWS ...** (top bar) for everyone on the team: sign in (existing AWS profile or just the access portal URL) → tick accounts → Find SQL Servers → **Connect**, or copy the **connection string** (ODBC / ADO.NET-SSMS / sqlcmd) with the password hidden, or deliberately with it (clipboard cleared after 60 s).
 - **AWS sign-in without the AWS CLI** (device authorization, same browser page as `aws sso login`; token written to the AWS CLI cache). Team members without admin rights need nothing but the exe.
