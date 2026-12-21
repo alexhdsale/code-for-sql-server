@@ -610,9 +610,9 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.set_status(f"Could not save settings: {exc}")
 
-    def open_aws_connect(self) -> None:
+    def open_aws_connect(self, auto: bool = False) -> None:
         from .aws_connect import AwsConnectDialog
-        AwsConnectDialog(self).exec()
+        AwsConnectDialog(self, auto=auto).exec()
 
     def show_about(self) -> None:
         from .. import __version__
@@ -1515,8 +1515,13 @@ def main(argv: list[str] | None = None) -> int:
                              f"link again.\n\nIssue: {link.key}"))
     QTimer.singleShot(0, lambda: w.set_status(team_msg or "Not connected. Pick a server and press Connect (Find servers adds all of them)."))
     QTimer.singleShot(3000, w.check_update)               # [2.7] tell the team when a newer exe is released
-    QTimer.singleShot(1500, w.auto_discover)
     last = cfg.profile(cfg.last_profile) if cfg.last_profile else None
+    if not cfg.profiles and not link and (cfg.aws_accounts or w._sso_base_profile()):
+        # [2.7.1] first start of a team member (team file / AWS setup script ran, no servers yet):
+        # open Connect with AWS and run it - sign in (browser: Allow) -> find servers -> pick -> Connect
+        QTimer.singleShot(800, lambda: w.open_aws_connect(auto=True))
+    else:
+        QTimer.singleShot(1500, w.auto_discover)
     if last and (last.auth != AUTH_SQL or link):
         QTimer.singleShot(400, w.connect_server)          # [2.0] reconnect to the last server on start
     return app.exec()

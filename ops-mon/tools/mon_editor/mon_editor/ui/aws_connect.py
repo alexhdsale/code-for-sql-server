@@ -82,9 +82,10 @@ def masked(text: str, password: str) -> str:
 
 
 class AwsConnectDialog(QDialog):
-    def __init__(self, win):
+    def __init__(self, win, auto: bool = False):
         super().__init__(win)
         from .pages import make_resizable
+        self.auto = auto                   # [2.7.1] first start: sign in + find servers without clicks
         self.win = win
         self.servers = []                  # DiscoveredServer
         self.labels: dict[str, str] = {}
@@ -186,6 +187,16 @@ class AwsConnectDialog(QDialog):
         self.status.setWordWrap(True)
         v.addWidget(self.status)
         self._load_start()
+        if auto:
+            QTimer.singleShot(300, self._auto_start)
+
+    def _auto_start(self) -> None:
+        if self.c_sso.currentData():
+            self.status.setText("First start: signing in to AWS and looking for your SQL Servers ...")
+            self.sign_in()
+        elif self.accounts.count():
+            self.auto = False
+            self.find()
 
     # ---------------------------------------------------------------------------------------------
     def _load_start(self) -> None:
@@ -239,6 +250,9 @@ class AwsConnectDialog(QDialog):
             self.win._store_accounts(accs)
             self._fill_accounts(self.win.cfg.aws_accounts)
             self.status.setText(f"{len(accs)} AWS account(s). Untick the ones you do not need, then press 2.")
+            if self.auto:                  # [2.7.1] go straight on to the servers
+                self.auto = False
+                self.find()
 
         def fail(e):
             self._busy(False)
