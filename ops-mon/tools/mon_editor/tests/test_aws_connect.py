@@ -68,3 +68,20 @@ def test_dialog_flow(qapp, monkeypatch):
     assert connected == ["MS-APP-STG"]
     assert w.b_version.text().startswith("MON Editor ")
     w.close()
+
+
+def test_first_start_runs_by_itself(qapp, monkeypatch):
+    w = make_window(qapp)
+    w.cfg.aws_accounts = []
+    monkeypatch.setattr(aws_connect, "sso_profiles", lambda: ["DBA-Access-111"])
+    monkeypatch.setattr("mon_editor.aws_accounts.sync_accounts", lambda base, login_fn=None: [
+        AwsAccount("111", "Production", ["DBA-Access"], "DBA-Access", "DBA-Access-111")])
+    found = []
+    monkeypatch.setattr("mon_editor.discovery.discover_all",
+                        lambda srcs, secrets: found.append(srcs) or {"servers": [], "labels": {}, "errors": []})
+    dlg = aws_connect.AwsConnectDialog(w, auto=True)
+    dlg.show()
+    pump(qapp, 1.5)
+    assert found == [[("DBA-Access-111", "us-east-1")]]          # signed in and searched without a click
+    dlg.close()
+    w.close()
